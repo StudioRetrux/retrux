@@ -37,13 +37,13 @@ async function load() {
     group by session order by started desc limit 500`) as Session[];
 }
 
-/** Sessions that reported in the last 15 s, with their last 2 minutes of beats (one per second). */
+/** Sessions that reported in the last 25 s (beats every 10 s), with their last 2 minutes of beats. */
 async function loadLive() {
   const db = perfDb();
   if (!db) return [];
   await db.ready;
   return (await db.sql`
-    with live as (select session from hero_perf group by session having max(at) > now() - interval '15 seconds')
+    with live as (select session from hero_perf group by session having max(at) > now() - interval '25 seconds')
     select h.session, max(h.ua) ua,
       (select data from hero_perf s where s.session = h.session and s.kind = 'start' order by at limit 1) spec,
       coalesce(json_agg(h.data order by h.at) filter (where h.kind <> 'start' and h.at > now() - interval '2 minutes'), '[]') beats,
@@ -67,7 +67,7 @@ export default async function Dash() {
       </p>
 
       <h2>Live now</h2>
-      <p className="muted" style={{ margin: "0 0 10px" }}>Every visitor on retrux.com reports once a second while the tab is visible.</p>
+      <p className="muted" style={{ margin: "0 0 10px" }}>Every visitor on retrux.com reports every 10 s; open a session to stream it once a second (it switches within 10 s).</p>
       <div className="cards">
         {live.length === 0 && <div className="muted">Nobody on the hero right now.</div>}
         {live.map((s) => <LiveCard key={s.session} s={s} />)}

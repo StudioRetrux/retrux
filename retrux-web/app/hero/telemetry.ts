@@ -3,12 +3,14 @@ import type { HeroEngine } from "./engine/HeroEngine";
 /**
  * Field performance reports for the hero, POSTed to /api/hero-perf (Neon, table hero_perf).
  *
- * One row per beacon: "start" (device spec), "beat" every second while the tab is visible (user, 29 Nov: the full per-second flow of
- * every visit), "end" when the tab is hidden, "lost" on a
+ * One row per beacon: "start" (device spec), "beat" every 10 s while the tab is visible, "end" when the tab is hidden, "lost" on a
  * WebGL context loss, "fail" when the engine could not start. A device that freezes or gets killed sends no "end": its last
  * "beat" is the last known state. Browsers expose no CPU or GPU utilisation, so the reports carry proxies: main-thread
  * long-task share (CPU), frame-time percentiles + the adaptive render scale (GPU load), the engine's GPU memory tally and
  * Chrome's JS heap (RAM).
+ *
+ * Watched sessions go per-second (user, 29 Nov): while someone has this session's /dash detail page open, the route answers each
+ * beat with `{ interval: 1000 }` (else 10000), and the next beat follows that. So the switch lands within one 10 s beat.
  */
 const URL_ = "/api/hero-perf";
 /** Only the production site reports (the route drops the rest too): no localhost, lab or preview sessions in the data. */
@@ -22,12 +24,24 @@ type Nav = Navigator & {
   userAgentData?: { getHighEntropyValues(h: string[]): Promise<Record<string, unknown>> };
 };
 
+const body = (kind: string, data: Record<string, unknown>) => JSON.stringify({ session, kind, t: Math.round(performance.now()), data });
+
+/** A beat: plain fetch, so the reply (the next interval) can be read. */
+async function beatFetch(data: Record<string, unknown>): Promise<number | undefined> {
+  try {
+    const r = await fetch(URL_, { method: "POST", body: body("beat", data), keepalive: true, headers: { "content-type": "application/json" } });
+    return r.status === 200 ? ((await r.json()) as { interval?: number }).interval : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function send(kind: string, data: Record<string, unknown>) {
   if (!enabled()) return;
-  const body = JSON.stringify({ session, kind, t: Math.round(performance.now()), data });
+  const body_ = body(kind, data);
   // sendBeacon survives the tab closing; fetch keepalive is the fallback.
-  if (!navigator.sendBeacon?.(URL_, new Blob([body], { type: "application/json" })))
-    void fetch(URL_, { method: "POST", body, keepalive: true, headers: { "content-type": "application/json" } }).catch(() => {});
+  if (!navigator.sendBeacon?.(URL_, new Blob([body_], { type: "application/json" })))
+    void fetch(URL_, { method: "POST", body: body_, keepalive: true, headers: { "content-type": "application/json" } }).catch(() => {});
 }
 
 async function deviceSpec() {
@@ -145,10 +159,17 @@ export function startHeroTelemetry(engine: HeroEngine, canvas: HTMLCanvasElement
   void Promise.all([deviceSpec(), battery]).then(([spec, b]) =>
     send("start", { ...spec, gpu: engine.gpu, tier: engine.state.tier, gpuTimer: engine.gpuTimed, battery: b ? { level: b.level, charging: b.charging } : null }),
   );
-  const timers: number[] = [];
-  // Hidden tabs skip their beats (the "end" already reported the hide); a tab that comes back resumes.
-  const beat = () => document.visibilityState === "visible" && send("beat", perf());
-  timers.push(window.setInterval(beat, 1_000));
+  // Hidden tabs skip their beats (the "end" already reported the hide); a tab that comes back resumes. The route sets the pace
+  // (1 s while the session's dash detail is open, else 10 s), clamped so a bad reply can neither flood nor silence it.
+  let interval = 10_000, timer = 0, stopped = false;
+  const loop = async () => {
+    if (document.visibilityState === "visible") {
+      const next = await beatFetch(perf());
+      if (typeof next === "number") interval = Math.min(60_000, Math.max(1_000, next));
+    }
+    if (!stopped) timer = window.setTimeout(loop, interval);
+  };
+  timer = window.setTimeout(loop, interval);
 
   const onHide = () => document.visibilityState === "hidden" && send("end", perf());
   const onLost = () => send("lost", perf());
@@ -157,7 +178,8 @@ export function startHeroTelemetry(engine: HeroEngine, canvas: HTMLCanvasElement
 
   return () => {
     cancelAnimationFrame(raf);
-    timers.forEach((t) => (clearTimeout(t), clearInterval(t)));
+    stopped = true;
+    clearTimeout(timer);
     obs?.disconnect();
     loafObs?.disconnect();
     document.removeEventListener("visibilitychange", onHide);

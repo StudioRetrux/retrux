@@ -33,8 +33,11 @@ export async function POST(req: Request) {
   if (!db) return new Response(null, { status: 204 }); // no DB linked (local dev): drop silently
   const { sql, ready } = db;
   await ready;
-  await sql`insert into hero_perf (session, kind, t, ua, country, data) values (
+  // One round trip: store the report and ask whether a /dash detail page is watching this session.
+  const [{ watched }] = await sql`with ins as (insert into hero_perf (session, kind, t, ua, country, data) values (
     ${b.session}, ${b.kind}, ${Number.isFinite(b.t) ? Math.round(b.t as number) : null},
-    ${req.headers.get("user-agent")?.slice(0, 400) ?? null}, ${req.headers.get("x-vercel-ip-country")}, ${JSON.stringify(b.data)})`;
-  return new Response(null, { status: 204 });
+    ${req.headers.get("user-agent")?.slice(0, 400) ?? null}, ${req.headers.get("x-vercel-ip-country")}, ${JSON.stringify(b.data)}))
+    select exists (select 1 from hero_watch where session = ${b.session} and until > now()) watched`;
+  // Beats read the reply: the next beat in 1 s while watched, else 10 s (app/hero/telemetry.ts).
+  return b.kind === "beat" ? Response.json({ interval: watched ? 1000 : 10000 }) : new Response(null, { status: 204 });
 }

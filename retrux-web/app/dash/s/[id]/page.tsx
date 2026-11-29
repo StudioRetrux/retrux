@@ -91,6 +91,12 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   const x = beats.map((r) => (r.t ?? 0) / 1000);
   const lastKind = rows[rows.length - 1].kind;
   const live = Date.now() - new Date(rows[rows.length - 1].at).getTime() < 90_000;
+  // Watching a live session switches its beats to one per second; this page re-renders every 2 s, so the mark lapses ~15 s after
+  // the page closes and the visitor drops back to every 10 s (api/hero-perf route + app/hero/telemetry.ts).
+  if (live && lastKind !== "end" && lastKind !== "lost")
+    await db.sql`insert into hero_watch (session, until) values (${id}, now() + interval '15 seconds')
+      on conflict (session) do update set until = excluded.until`;
+  const perSecond = beats.length > 1 && (beats[beats.length - 1].t ?? 0) - (beats[beats.length - 2].t ?? 0) < 2000;
   const durS = Math.max(0, ...x);
   const [label, cls] = status({ last_kind: lastKind, live, gpu: spec.gpu });
   const findings = diagnose(spec, B, lastKind, live, durS);
@@ -103,7 +109,12 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
     <Page>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <a href="/dash" className="muted">← all sessions</a>
-        {live && <LiveRefresh />}
+        {live && (
+          <span className="row">
+            <span className={perSecond ? "live" : "muted"}>{perSecond ? "streaming 1/s" : "switching to 1/s (≤ 10 s)…"}</span>
+            <LiveRefresh />
+          </span>
+        )}
       </div>
       <h1 style={{ marginTop: 10 }}>{shortUa(ua)}{spec.hints?.model ? ` · ${spec.hints.model}` : ""} <span className={cls} style={{ fontSize: 14 }}>{label}</span></h1>
       <div className="muted break">{spec.gpu ?? "(no device report)"}</div>
@@ -134,7 +145,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
 
       <h2>Timeline</h2>
       {beats.length < 2 ? (
-        <p className="muted">Fewer than two reports: nothing to chart yet{live ? " (reports arrive every second)" : ""}.</p>
+        <p className="muted">Fewer than two reports: nothing to chart yet{live ? " (reports arrive every 10 s, every second while this page is open)" : ""}.</p>
       ) : (
         <>
           <Chart title="Frame time" unit=" ms" cap={100} x={x} marks={stalls.map((s) => s[0])} refs={[{ y: 16.7, label: "60 fps" }, { y: 33.3, label: "30 fps" }]}
