@@ -37,7 +37,7 @@ async function load() {
     group by session order by started desc limit 500`) as Session[];
 }
 
-/** Sessions that reported in the last 15 s, with their last 2 minutes of beats (live testers send one every 2 s). */
+/** Sessions that reported in the last 15 s, with their last 2 minutes of beats (one per second). */
 async function loadLive() {
   const db = perfDb();
   if (!db) return [];
@@ -67,7 +67,7 @@ export default async function Dash() {
       </p>
 
       <h2>Live now</h2>
-      <p className="muted" style={{ margin: "0 0 10px" }}>Browsers that logged in to /dash once (this one included) stream every 2 s; other visitors report every 60 s.</p>
+      <p className="muted" style={{ margin: "0 0 10px" }}>Every visitor on retrux.com reports once a second while the tab is visible.</p>
       <div className="cards">
         {live.length === 0 && <div className="muted">Nobody on the hero right now.</div>}
         {live.map((s) => <LiveCard key={s.session} s={s} />)}

@@ -134,7 +134,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
 
       <h2>Timeline</h2>
       {beats.length < 2 ? (
-        <p className="muted">Fewer than two reports: nothing to chart yet{live ? " (live testers report every 2 s)" : ""}.</p>
+        <p className="muted">Fewer than two reports: nothing to chart yet{live ? " (reports arrive every second)" : ""}.</p>
       ) : (
         <>
           <Chart title="Frame time" unit=" ms" cap={100} x={x} marks={stalls.map((s) => s[0])} refs={[{ y: 16.7, label: "60 fps" }, { y: 33.3, label: "30 fps" }]}

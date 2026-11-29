@@ -3,12 +3,12 @@ import type { HeroEngine } from "./engine/HeroEngine";
 /**
  * Field performance reports for the hero, POSTed to /api/hero-perf (Neon, table hero_perf).
  *
- * One row per beacon: "start" (device spec), "beat" at 10 s, 30 s then every 60 s, "end" when the tab is hidden, "lost" on a
+ * One row per beacon: "start" (device spec), "beat" every second while the tab is visible (user, 29 Nov: the full per-second flow of
+ * every visit), "end" when the tab is hidden, "lost" on a
  * WebGL context loss, "fail" when the engine could not start. A device that freezes or gets killed sends no "end": its last
  * "beat" is the last known state. Browsers expose no CPU or GPU utilisation, so the reports carry proxies: main-thread
  * long-task share (CPU), frame-time percentiles + the adaptive render scale (GPU load), the engine's GPU memory tally and
- * Chrome's JS heap (RAM). Live testers (logged in to /dash once on this browser: cookie hero_live) beat every 2 s instead, for the
- * dash's "Live now" panel.
+ * Chrome's JS heap (RAM).
  */
 const URL_ = "/api/hero-perf";
 /** Only the production site reports (the route drops the rest too): no localhost, lab or preview sessions in the data. */
@@ -146,12 +146,9 @@ export function startHeroTelemetry(engine: HeroEngine, canvas: HTMLCanvasElement
     send("start", { ...spec, gpu: engine.gpu, tier: engine.state.tier, gpuTimer: engine.gpuTimed, battery: b ? { level: b.level, charging: b.charging } : null }),
   );
   const timers: number[] = [];
-  const beat = () => send("beat", perf());
-  if (/(^|; )hero_live=1/.test(document.cookie)) timers.push(window.setInterval(beat, 2_000));
-  else {
-    timers.push(window.setTimeout(beat, 10_000), window.setTimeout(beat, 30_000));
-    timers.push(window.setTimeout(() => timers.push(window.setInterval(beat, 60_000)), 30_000));
-  }
+  // Hidden tabs skip their beats (the "end" already reported the hide); a tab that comes back resumes.
+  const beat = () => document.visibilityState === "visible" && send("beat", perf());
+  timers.push(window.setInterval(beat, 1_000));
 
   const onHide = () => document.visibilityState === "hidden" && send("end", perf());
   const onLost = () => send("lost", perf());

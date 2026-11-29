@@ -73,7 +73,7 @@ type Series = { label: string; color: string; values: (number | null | undefined
 
 /**
  * Line chart over session time. Lines stay 1.5 px at any width (non-scaling stroke); labels are HTML, so the SVG can stretch.
- * Long sessions get 6 px per sample and scroll sideways inside the chart only.
+ * Long sessions (one sample per second) get 3 px per sample and scroll sideways inside the chart only.
  */
 export function Chart({ title, x, series, unit = "", refs = [], marks = [], height = 140, cap }: {
   title: string; x: number[]; series: Series[]; unit?: string; refs?: { y: number; label: string }[]; marks?: number[]; height?: number;
@@ -109,7 +109,7 @@ export function Chart({ title, x, series, unit = "", refs = [], marks = [], heig
         <span className="muted" style={{ marginLeft: "auto" }}>axis {n(hi / 1.08, 0)}{unit}{cap != null && top > cap ? ` (clipped, peak ${n(top)}${unit})` : ""}</span>
       </div>
       <div className="scroll">
-        <div style={{ minWidth: `max(100%, ${x.length * 6}px)`, position: "relative" }}>
+        <div style={{ minWidth: `max(100%, ${x.length * 3}px)`, position: "relative" }}>
           <svg viewBox={`0 0 ${W} ${height}`} preserveAspectRatio="none" style={{ width: "100%", height, display: "block" }}>
             {refs.map((r) => (
               <line key={r.label} x1={0} x2={W} y1={py(r.y)} y2={py(r.y)} stroke="#2a3542" strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
