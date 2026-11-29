@@ -64,3 +64,39 @@ export function trackGpuMemory(gl: WebGL2RenderingContext): GpuMemory {
   wrap("deleteRenderbuffer", (x: WebGLRenderbuffer | null) => set(x, 0));
   return st;
 }
+
+/**
+ * GPU time per frame from EXT_disjoint_timer_query_webgl2 (Chrome desktop exposes it; Safari / Firefox / most phones do not:
+ * then `supported` is false and nothing is recorded). Results arrive a few frames late; disjoint (invalid) results are dropped.
+ */
+export class GpuTimer {
+  private ext: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null;
+  private pending: WebGLQuery[] = [];
+  private active: WebGLQuery | null = null;
+  constructor(private gl: WebGL2RenderingContext, private onResult: (ms: number) => void) {
+    this.ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
+  }
+  get supported() {
+    return !!this.ext;
+  }
+  begin() {
+    if (!this.ext || this.pending.length > 4) return; // the GPU is far behind: skip a sample rather than queue more
+    this.active = this.gl.createQuery();
+    if (this.active) this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, this.active);
+  }
+  end() {
+    const { gl, ext } = this;
+    if (!ext) return;
+    if (this.active) {
+      gl.endQuery(ext.TIME_ELAPSED_EXT);
+      this.pending.push(this.active);
+      this.active = null;
+    }
+    const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+    while (this.pending.length && gl.getQueryParameter(this.pending[0], gl.QUERY_RESULT_AVAILABLE)) {
+      const q = this.pending.shift()!;
+      if (!disjoint) this.onResult(gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6);
+      gl.deleteQuery(q);
+    }
+  }
+}

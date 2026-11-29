@@ -3,11 +3,22 @@ import { perfDb } from "./db";
 /**
  * Hero field telemetry sink (app/hero/telemetry.ts). One row per beacon; query e.g.
  *   select at, kind, data->>'fps' fps, data->>'gpuMB' gpu, ua from hero_perf where session = '…' order by at;
- * No IP is stored; the country comes from Vercel's geo header.
+ * No IP is stored; the country comes from Vercel's geo header. Only pages served from retrux.com are logged (user, 29 Nov): reports
+ * from localhost, previews or anywhere else are accepted and dropped. The client checks the host too (telemetry.ts LOG_HOSTS).
  */
+const LOG_HOSTS = new Set(["retrux.com", "www.retrux.com"]);
 const KINDS = new Set(["start", "beat", "end", "lost", "fail"]);
 
+const host = (u: string | null) => {
+  try {
+    return u ? new URL(u).hostname : "";
+  } catch {
+    return "";
+  }
+};
+
 export async function POST(req: Request) {
+  if (!LOG_HOSTS.has(host(req.headers.get("origin")) || host(req.headers.get("referer")))) return new Response(null, { status: 204 });
   const text = await req.text();
   if (text.length > 8192) return new Response(null, { status: 413 });
   let b: { session?: unknown; kind?: unknown; t?: unknown; data?: unknown };
