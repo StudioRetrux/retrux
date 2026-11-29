@@ -3673,10 +3673,11 @@ export class Water {
           depthTest: false,
           depthWrite: false,
         });
-        // Full float: a half-float cache rounded the term once more than the computed path (1-ulp differences in ~10 % of the
-        // lake pixels after the later shading). Float targets are renderable wherever the heightfield (LakeHeight) is.
+        // Half float (29 Nov, GPU memory): full float bought nothing visible but cost 16 B/px at full resolution (46 MB on a
+        // retina MacBook). Half float rounds the term once more than the computed path (1-ulp differences in ~10 % of the lake
+        // pixels after the later shading, below 8-bit output).
         this.cacheTarget = new THREE.WebGLRenderTarget(2, 2, {
-          type: THREE.FloatType,
+          type: THREE.HalfFloatType,
           format: THREE.RGBAFormat,
           depthBuffer: false,
           generateMipmaps: false,

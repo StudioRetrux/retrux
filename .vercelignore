@@ -1,0 +1,14 @@
+# Vercel CLI deploys run from the repo root (the project's Root Directory is retrux-web): upload only the site.
+/*
+!/retrux-web
+retrux-web/node_modules
+retrux-web/.next
+retrux-web/.env*
+retrux-web/hero-lab
+retrux-web/public/models
+retrux-web/**/*.py
+retrux-web/inspect-glb.mjs
+retrux-web/inspect-glb-raw.mjs
+retrux-web/probe.mjs
+retrux-web/screenshot.mjs
+retrux-web/tsconfig.tsbuildinfo

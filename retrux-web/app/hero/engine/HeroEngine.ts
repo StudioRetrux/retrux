@@ -13,6 +13,7 @@ import { Shards } from "./hero/Shards";
 import { clamp, ease, smoothstep } from "./math";
 import { DEFAULT_POST, PostChain, type PostParams } from "./pipeline/PostChain";
 import { createAAUniforms, P4PERF, RenderPipeline, type PassHooks } from "./pipeline/RenderPipeline";
+import { trackGpuMemory, type GpuMemory } from "./gpuMemory";
 import { AdaptiveScale, detectTier, profileFor } from "./quality";
 import { createHeroState, LAYER, type HeroState, type QualityProfile, type TierName } from "./types";
 import { createSharedUniforms, cubeUVDefines } from "./uniforms";
@@ -61,10 +62,15 @@ const LAKE_EDGE_TAA_WEIGHT = 0.5;
  */
 const GLIDE = { wSlow: 0.85, wFast: 0.7, v0: 0.15, v1: 0.5, gamma: 1.25, clip: 0, sigmaBand: 0.3, sharp: -0.5 };
 
+/** Drawing-buffer pixel budget (1920 x 1080). `?maxpx=<n>` overrides it in the lab for memory / sharpness comparisons. */
+const MAX_BUFFER_PX = Number(typeof location !== "undefined" && new URLSearchParams(location.search).get("maxpx")) || 1920 * 1080;
+
 export class HeroEngine {
   readonly state: HeroState = createHeroState();
   readonly profile: QualityProfile;
   readonly gpu: string;
+  /** Estimated GPU bytes allocated (lower bound; see gpuMemory.ts): the lab HUD and the field telemetry read it. */
+  readonly gpuMemory: GpuMemory;
   /** P4 round 1, lane orb (Q2 orb glass, Q4 hold charge, Q7 crystals): T1 / T2 only, T0 unchanged; `?p4orb=0` off (MAIN). */
   private readonly p4: boolean;
   private renderer: THREE.WebGLRenderer;
@@ -164,6 +170,7 @@ export class HeroEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.renderer.debug.checkShaderErrors = !!opts.debug;
+    this.gpuMemory = trackGpuMemory(this.renderer.getContext() as WebGL2RenderingContext);
 
     const urlTier = typeof location !== "undefined" ? new URLSearchParams(location.search).get("tier") : null;
     const detected = detectTier(this.renderer.getContext() as WebGL2RenderingContext);
@@ -783,7 +790,14 @@ export class HeroEngine {
     const c = this.opts.canvas;
     const w = Math.max(1, c.clientWidth);
     const h = Math.max(1, c.clientHeight);
-    const dpr = Math.min(typeof devicePixelRatio === "number" ? devicePixelRatio : 1, this.profile.maxDpr);
+    // Every full-screen target (MSAA colour + depth, refraction, lake passes) scales with the drawing buffer: on large or
+    // retina screens they reached ~1.1 GB of GPU memory (2560x1440 @ 1.5, T2), which froze shared-memory laptops. The buffer
+    // is capped at MAX_BUFFER_PX (the DPR drops below 1 on screens larger than that); the render scale still applies on top.
+    const dpr = Math.min(
+      typeof devicePixelRatio === "number" ? devicePixelRatio : 1,
+      this.profile.maxDpr,
+      Math.sqrt(MAX_BUFFER_PX / (w * h)),
+    );
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
     const buf = this.renderer.getDrawingBufferSize(this.tmpSize);

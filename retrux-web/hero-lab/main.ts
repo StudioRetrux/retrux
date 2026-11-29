@@ -105,6 +105,8 @@ if (debug) hud.style.display = "block";
 addEventListener("keydown", (e) => {
   if (e.key === "d" && !(e.target instanceof HTMLInputElement)) hud.style.display = hud.style.display === "block" ? "none" : "block";
 });
+const mb = (b?: number) => ((b ?? 0) / 1048576).toFixed(0);
+const heap = () => (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory; // Chrome only
 let prev = performance.now();
 const tick = (now: number) => {
   sound.update(Math.min(0.1, (now - prev) / 1000));
@@ -114,7 +116,9 @@ const tick = (now: number) => {
     hud.textContent =
       `fps ${s.fps.toFixed(0)}  tier ${s.tier}  scale ${s.renderScale.toFixed(2)}\n` +
       `hover ${s.hover.toFixed(2)}  hold ${s.hold.toFixed(2)}  shatter ${s.shatter.toFixed(2)}\n` +
-      `spin ${s.spin.toFixed(2)}  intro ${s.intro.toFixed(2)}  gpu ${engine.gpu}`;
+      `spin ${s.spin.toFixed(2)}  intro ${s.intro.toFixed(2)}  gpu ${engine.gpu}\n` +
+      `gpu mem ~${mb(engine.gpuMemory?.bytes)} MB (peak ${mb(engine.gpuMemory?.peak)})  buffer ${canvas.width}x${canvas.height}` +
+      (heap() ? `  js ${mb(heap()!.usedJSHeapSize)} MB` : "");
   }
   requestAnimationFrame(tick);
 };

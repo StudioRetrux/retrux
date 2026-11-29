@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { HeroEngine } from "./engine/HeroEngine";
+import { reportHeroFailure, startHeroTelemetry } from "./telemetry";
 
 /**
  * Mounts the real-time ice hero behind the Figma overlay. The engine, the UI
@@ -66,6 +67,7 @@ export function HeroExperience() {
         });
       } catch (err) {
         console.error(err);
+        reportHeroFailure(err);
         // No WebGL 2 (the poster): the sound engine is never wired, so the Sound toggle would be a dead control.
         document.querySelector<HTMLElement>("[data-sound-toggle]")?.setAttribute("hidden", "");
         setFailed(true);
@@ -74,6 +76,7 @@ export function HeroExperience() {
         return;
       }
       cleanups.push(() => engine.dispose());
+      cleanups.push(startHeroTelemetry(engine, canvas));
 
       const cursor = new Cursor(() => engine.state);
       cleanups.push(() => cursor.dispose());

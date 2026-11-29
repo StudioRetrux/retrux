@@ -14,7 +14,7 @@ flicker fix, and the meta tags / share image / icons). Its `retrux-web/` is byte
 
 ## Option A: Vercel (recommended, same setup as staging)
 
-1. Vercel → Add New → Project → import `fvldi/retrux-hero-rnd`.
+1. Vercel → Add New → Project → import `StudioRetrux/retrux`.
 2. Root Directory `retrux-web`. Framework preset Next.js (detected). Build and output settings: defaults. No env vars.
 3. Production branch: not `hero-round11` itself (R&D notes keep landing there and would auto-deploy). Create a release
    branch at the release commit (`git branch release 524c88f && git push origin release`) and set it as the production
@@ -110,6 +110,6 @@ far slabs come as a later release on this branch; redeploy the same way when it 
 ## Links
 
 - Latest staging (= this release): https://retrux-staging.vercel.app
-- Release commit: https://github.com/fvldi/retrux-hero-rnd/commit/524c88f
+- Release commit: `524c88f` in the old fvldi/retrux-hero-rnd history (this repo has a fresh history)
 - UI design (Figma): https://www.figma.com/design/PBjdUahkIWrc6BDTQv4wNR/Retrux-Web-Revamp?node-id=2979-1492
 - Old static staging from 19 Nov (outdated, do not use as reference): https://staging.retrux.com
