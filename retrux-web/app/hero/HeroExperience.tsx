@@ -6,7 +6,7 @@ import type { HeroEngine } from "./engine/HeroEngine";
 import { reportHeroFailure, startHeroTelemetry } from "./telemetry";
 
 /** The loader's frame sprite (engine/ui/BearLoader.ts), fetched with the page so the bear is there at once. */
-const LOADER_SPRITE = "/hero/loader/bear.webp?v=709";
+const LOADER_SPRITE = "/hero/loader/bear.webp?v=709e";
 
 /** What the page needs from a loader: the bear (default) or the previous "R" mark loader (`?loader=r`). */
 type PageLoader = {

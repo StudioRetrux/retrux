@@ -5,7 +5,10 @@ import { BEAR_LOADER_CSS, BEAR_OUT_BEAT_MS, injectStyles, LOADER_DISSOLVE_MS } f
  * Page loader (client, 30 Nov 2026). Layout: Figma 2997:1714 "D/Loader". Motion: "01. Logo/Logo Animation/Retrux Logo -
  * Potrait.mp4" (1080 x 1920, 30 fps), frame for frame:
  *   KF01 (frame 7) -> KF02 (frame 25) -> on to frame 35: the clip blinks once on its way (frames 31..34);
- *   still loading: the head holds on frame 35 (eyes open) and blinks with the clip's own blink frames (31..35) every few s;
+ *   still loading: the head holds on frame 35 (eyes open) and blinks every few s with the clip's own eyelids (31..34) and
+ *   nothing else: the clip's head still drifts through 31..35, so an idle blink draws frame 35 with only the eye area taken
+ *   from its blink cell (the clip's lids aligned to frame 35's eye; client, 1 Dec: "pas kedip ga gerakin apa apa kecuali
+ *   kedipannya");
  *   loaded: it plays on to KF3 (frame 46). After KF3 the clip turns into the "R"; that part is never drawn.
  * The way out is the previous loader's dissolve (client: "fade kaya awal"; blur under the paper, the paper fades, the content
  * fades and rises 16 px), started WITH the run to KF3, never after it ("paralel ... seamless, momentum, ga ada stop freeze di
@@ -14,7 +17,7 @@ import { BEAR_LOADER_CSS, BEAR_OUT_BEAT_MS, injectStyles, LOADER_DISSOLVE_MS } f
  *
  * The bear is drawn in a worker on an OffscreenCanvas (WebGL2): while the scene loads, the main thread has 0.3..0.9 s long
  * tasks and a main-thread player froze through them. Frames come from one sprite (public/hero/loader/bear.webp: frames
- * 7..46, cells of 324 x 256 video px cut at (415, 829), 8 per row, on white); the shader turns the white paper into alpha
+ * 7..46, then the 4 idle-blink eye cells, cells of 324 x 256 video px cut at (415, 829), 8 per row, on white); the shader turns the white paper into alpha
  * (alpha = 1 - min(rgb), colour = (c - min) / alpha), so the mark sits on the page's gradient with no box, as on the clip's
  * paper. Without OffscreenCanvas / WebGL2 in workers the same clip plays on a 2D canvas on the main thread.
  */
@@ -24,11 +27,16 @@ const FIRST = 7; // KF01
 const IDLE = 35; // eyes open again after the clip's blink: the pose held while loading (KF02 + 10 frames of settle)
 const LAST = 46; // KF3
 const BLINK = [31, 32, 33, 34, 35];
+/** The idle blink's eye cells (BLINK[0..3]) follow the clip's frames in the sprite: frame 35 with the clip's lids of 31..34. */
+const BLINK_CELL = LAST - FIRST + 1;
+/** The idle blink only touches this box of the cell (x0, y0, x1, y1, cell px): it ramps in over EYE_FEATHER px, frame 35 outside. */
+const EYE: [number, number, number, number] = [176, 32, 233, 60];
+const EYE_FEATHER = 3;
 const CELL_W = 324;
 const CELL_H = 256;
 const COLS = 8;
 const SPRITE_W = 2592;
-const SPRITE_H = 1280;
+const SPRITE_H = 1536;
 const CROP_X = 415;
 const CROP_Y = 829;
 const VIDEO_CX = 540;
@@ -77,6 +85,10 @@ type ClipCfg = {
   idle: number;
   last: number;
   blink: number[];
+  /** Sprite cell of the idle blink's first eye frame (blink[0]); idle blinks draw cell idle with the eye box from there. */
+  blinkCell: number;
+  eye: [number, number, number, number];
+  eyeFeather: number;
   /** Idle blinks: the first firstMin..firstMax ms after the held pose is reached, then every gapMin..gapMax ms, sometimes twice in a row (probability dbl). */
   firstMin: number;
   firstMax: number;
@@ -101,6 +113,9 @@ const CLIP: ClipCfg = {
   idle: IDLE,
   last: LAST,
   blink: BLINK,
+  blinkCell: BLINK_CELL,
+  eye: EYE,
+  eyeFeather: EYE_FEATHER,
   firstMin: 800,
   firstMax: 1200,
   gapMin: 2200,
@@ -143,13 +158,24 @@ uniform sampler2D uSprite;
 uniform vec2 uCell;
 uniform float uCols;
 uniform float uFrame;
+uniform float uEyeFrame;
+uniform vec4 uEye;
+uniform float uFeather;
 uniform float uA;
 out vec4 o;
+vec3 cellAt(float f, ivec2 px) {
+  ivec2 cell = ivec2(int(mod(f, uCols)), int(floor(f / uCols)));
+  return texelFetch(uSprite, cell * ivec2(uCell) + px, 0).rgb;
+}
 void main() {
   ivec2 px = ivec2(gl_FragCoord.xy);
   px.y = int(uCell.y) - 1 - px.y;
-  ivec2 cell = ivec2(int(mod(uFrame, uCols)), int(floor(uFrame / uCols)));
-  vec3 c = texelFetch(uSprite, cell * ivec2(uCell) + px, 0).rgb;
+  vec3 c = cellAt(uFrame, px);
+  if (uEyeFrame >= 0.0) {
+    vec2 p = vec2(px) + 0.5;
+    float w = clamp(min(min(p.x - uEye.x, uEye.z - p.x), min(p.y - uEye.y, uEye.w - p.y)) / uFeather, 0.0, 1.0);
+    if (w > 0.0) c = mix(c, cellAt(uEyeFrame, px), w);
+  }
   float m = min(c.r, min(c.g, c.b));
   float a = 1.0 - m;
   if (a < 0.012) { o = vec4(0.0); return; }
@@ -177,7 +203,10 @@ void main() {
   gl.useProgram(prog);
   gl.bindVertexArray(gl.createVertexArray());
   const uFrame = gl.getUniformLocation(prog, "uFrame");
+  const uEyeFrame = gl.getUniformLocation(prog, "uEyeFrame");
   const uA = gl.getUniformLocation(prog, "uA");
+  gl.uniform4f(gl.getUniformLocation(prog, "uEye"), cfg.eye[0], cfg.eye[1], cfg.eye[2], cfg.eye[3]);
+  gl.uniform1f(gl.getUniformLocation(prog, "uFeather"), cfg.eyeFeather);
   gl.uniform1i(gl.getUniformLocation(prog, "uSprite"), 0);
   gl.uniform2f(gl.getUniformLocation(prog, "uCell"), cfg.cellW, cfg.cellH);
   gl.uniform1f(gl.getUniformLocation(prog, "uCols"), cfg.cols);
@@ -201,6 +230,8 @@ void main() {
   let last = -1;
   let clock = 0;
   let lastAt = -1;
+  // Set at the first idle blink: from then on blink frames move the eyelids only (the intro's blink plays the clip as is).
+  let idling = false;
   const gap = () => cfg.gapMin + Math.random() * (cfg.gapMax - cfg.gapMin);
   let blinkIn = cfg.firstMin + Math.random() * (cfg.firstMax - cfg.firstMin);
   const range = (a: number, b: number) => {
@@ -208,6 +239,8 @@ void main() {
     for (let i = a; i <= b; i++) r.push(i);
     return r;
   };
+  /** The eye cell an idle blink frame takes its eye box from, or -1 (the frame's own cell, whole). */
+  const eyeOf = (i: number) => (idling && i >= cfg.blink[0] && i < cfg.idle ? cfg.blinkCell + i - cfg.blink[0] : -1);
   /** The run to KF3's fade-out (cfg.outFrom / outTo) at rAF time t: by the run's own progress, so a late frame stays in step. */
   const outAlpha = (t: number) => {
     if (!completing || cur <= cfg.idle) return 1;
@@ -235,6 +268,7 @@ void main() {
     }
     blinkIn -= 1000 / cfg.fps;
     if (blinkIn <= 0) {
+      idling = true;
       queue = cfg.blink.slice();
       blinkIn = Math.random() < cfg.dbl ? 200 : gap();
       show(queue.shift()!);
@@ -255,12 +289,15 @@ void main() {
     if (n === 2) clock = Math.min(clock, stepMs);
     // The head fades in over 0.22 s when it first appears (KF01), and out on its run to KF3.
     const a = Math.min(1, (t - bornAt) / 220) * outAlpha(t);
-    if (cur !== drawn || a !== drawnA) {
-      gl.uniform1f(uFrame, cur - cfg.first);
+    const eye = eyeOf(cur);
+    const key = eye >= 0 ? 1000 + cur : cur;
+    if (key !== drawn || a !== drawnA) {
+      gl.uniform1f(uFrame, (eye >= 0 ? cfg.idle : cur) - cfg.first);
+      gl.uniform1f(uEyeFrame, eye);
       gl.uniform1f(uA, a);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       if (drawn < 0) post({ type: "ready" });
-      drawn = cur;
+      drawn = key;
       drawnA = a;
     }
     raf(frame);
@@ -342,6 +379,7 @@ function bearPlayer2D(cfg: ClipCfg, ctx: CanvasRenderingContext2D, sprite: Canva
   let clock = 0;
   let lastAt = -1;
   let shownA = 1;
+  let idling = false;
   const gap = () => cfg.gapMin + Math.random() * (cfg.gapMax - cfg.gapMin);
   let blinkIn = cfg.firstMin + Math.random() * (cfg.firstMax - cfg.firstMin);
   const range = (a: number, b: number) => {
@@ -358,14 +396,33 @@ function bearPlayer2D(cfg: ClipCfg, ctx: CanvasRenderingContext2D, sprite: Canva
     const x = Math.min(1, Math.max(0, (ms - cfg.outFrom) / (cfg.outTo - cfg.outFrom)));
     return 1 - x * x * (3 - 2 * x);
   };
-  const frame = (i: number) => {
-    const hit = frames.get(i);
-    if (hit) return hit;
-    const k = i - cfg.first;
+  /** As bearGL: the eye cell an idle blink frame takes its eye box from, or -1. */
+  const eyeOf = (i: number) => (idling && i >= cfg.blink[0] && i < cfg.idle ? cfg.blinkCell + i - cfg.blink[0] : -1);
+  const cell = (k: number) => {
     work.clearRect(0, 0, cfg.cellW, cfg.cellH);
     work.drawImage(sprite, (k % cfg.cols) * cfg.cellW, Math.floor(k / cfg.cols) * cfg.cellH, cfg.cellW, cfg.cellH, 0, 0, cfg.cellW, cfg.cellH);
-    const img = work.getImageData(0, 0, cfg.cellW, cfg.cellH);
+    return work.getImageData(0, 0, cfg.cellW, cfg.cellH);
+  };
+  const frame = (i: number) => {
+    const eye = eyeOf(i);
+    const key = eye >= 0 ? 1000 + i : i;
+    const hit = frames.get(key);
+    if (hit) return hit;
+    const img = cell((eye >= 0 ? cfg.idle : i) - cfg.first);
     const d = img.data;
+    if (eye >= 0) {
+      // As the shader: frame 35, with the eye box ramped in from the eye cell.
+      const e = cell(eye).data;
+      const [x0, y0, x1, y1] = cfg.eye;
+      for (let y = Math.max(0, Math.floor(y0)); y < Math.min(cfg.cellH, Math.ceil(y1)); y++) {
+        for (let x = Math.max(0, Math.floor(x0)); x < Math.min(cfg.cellW, Math.ceil(x1)); x++) {
+          const w = Math.min(1, Math.max(0, Math.min(x + 0.5 - x0, x1 - x - 0.5, y + 0.5 - y0, y1 - y - 0.5) / cfg.eyeFeather));
+          if (w <= 0) continue;
+          const p = (y * cfg.cellW + x) * 4;
+          for (let c = 0; c < 3; c++) d[p + c] = d[p + c] + (e[p + c] - d[p + c]) * w;
+        }
+      }
+    }
     for (let p = 0; p < d.length; p += 4) {
       const r = d[p];
       const g = d[p + 1];
@@ -382,7 +439,7 @@ function bearPlayer2D(cfg: ClipCfg, ctx: CanvasRenderingContext2D, sprite: Canva
       d[p + 2] = (b - m) * s;
       d[p + 3] = a;
     }
-    frames.set(i, img);
+    frames.set(key, img);
     return img;
   };
   const show = (i: number) => {
@@ -404,6 +461,7 @@ function bearPlayer2D(cfg: ClipCfg, ctx: CanvasRenderingContext2D, sprite: Canva
     }
     blinkIn -= 1000 / cfg.fps;
     if (blinkIn <= 0) {
+      idling = true;
       queue = cfg.blink.slice();
       blinkIn = Math.random() < cfg.dbl ? 200 : gap();
       show(queue.shift()!);
