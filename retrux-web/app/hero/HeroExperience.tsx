@@ -1,8 +1,22 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { preload } from "react-dom";
 import type { HeroEngine } from "./engine/HeroEngine";
 import { reportHeroFailure, startHeroTelemetry } from "./telemetry";
+
+/** The loader's frame sprite (engine/ui/BearLoader.ts), fetched with the page so the bear is there at once. */
+const LOADER_SPRITE = "/hero/loader/bear.webp?v=709";
+
+/** What the page needs from a loader: the bear (default) or the previous "R" mark loader (`?loader=r`). */
+type PageLoader = {
+  setProgress(p: number): void;
+  /** Loading is done: onStart(preroll) at once (the scene starts under the loader, its opener posed preroll s in), onWarm
+   *  once it has drawn its first frames, onOpen as the scene resumes from there. */
+  reveal(onStart?: (preroll: number) => void, onOpen?: () => void, onWarm?: () => void): Promise<void>;
+  finish(): Promise<void>;
+  dispose(): void;
+};
 
 /**
  * Mounts the real-time ice hero behind the Figma overlay. The engine, the UI
@@ -10,6 +24,7 @@ import { reportHeroFailure, startHeroTelemetry } from "./telemetry";
  * modules; this component only wires them to the page and cleans up.
  */
 export function HeroExperience() {
+  preload(LOADER_SPRITE, { as: "image", fetchPriority: "high" });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const loaderRef = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
@@ -24,15 +39,43 @@ export function HeroExperience() {
     const cleanups: (() => void)[] = [];
 
     (async () => {
-      const [{ HeroEngine }, { Loader }, { revealHeroText }, { Cursor }, { mountSoundWave }, { SoundEngine }, { InkText }] = await Promise.all([
+      const rest = Promise.all([
         import("./engine/HeroEngine"),
-        import("./engine/ui/Loader"),
         import("./engine/ui/Reveal"),
         import("./engine/ui/Cursor"),
         import("./engine/ui/SoundWave"),
         import("./engine/audio/SoundEngine"),
         import("./engine/ui/Ink"),
       ]);
+      // Awaited below, after the loader is up; a failure there still throws.
+      rest.catch(() => undefined);
+
+      // The loader first (a small chunk): the bear plays while the engine's chunks are still on their way.
+      // Client, 30 Nov: the bear loader (Figma 2997:1714 + the logo clip); `?loader=r` = the previous "R" mark loader.
+      let loader: PageLoader;
+      if (new URLSearchParams(location.search).get("loader") === "r") {
+        const { Loader } = await import("./engine/ui/Loader");
+        if (disposed) return;
+        const old = new Loader(loaderRoot);
+        loader = {
+          setProgress: (p) => old.setProgress(p),
+          reveal: (onStart, onOpen) => {
+            onStart?.(0);
+            onOpen?.();
+            return old.finish();
+          },
+          finish: () => old.finish(),
+          dispose: () => old.dispose(),
+        };
+      } else {
+        const { BearLoader } = await import("./engine/ui/BearLoader");
+        if (disposed) return;
+        loader = new BearLoader(loaderRoot, { sprite: LOADER_SPRITE });
+      }
+      cleanups.push(() => loader.dispose());
+      setCovered(false);
+
+      const [{ HeroEngine }, { revealHeroText }, { Cursor }, { mountSoundWave }, { SoundEngine }, { InkText }] = await rest;
       if (disposed) return;
 
       // The copy appears and leaves like ink on rice paper (start, press-and-hold, release).
@@ -46,10 +89,6 @@ export function HeroExperience() {
 
       // Set once the sound engine exists: the hold callback is wired into the engine before it.
       let holdSound: ((on: boolean) => void) | null = null;
-
-      const loader = new Loader(loaderRoot);
-      cleanups.push(() => loader.dispose());
-      setCovered(false);
 
       let engine: HeroEngine;
       try {
@@ -77,6 +116,8 @@ export function HeroExperience() {
       }
       cleanups.push(() => engine.dispose());
       cleanups.push(startHeroTelemetry(engine, canvas));
+      // The opening move waits for the loader to open (set before anything can start the render loop).
+      engine.holdIntro();
 
       const cursor = new Cursor(() => engine.state);
       cleanups.push(() => cursor.dispose());
@@ -220,22 +261,53 @@ export function HeroExperience() {
       try {
         await engine.load();
         if (disposed) return;
-        engine.start();
+        // `?ldwait=6`: keep the loader 6 s longer (review the idle blink loop on a fast connection).
+        const extra = Number(new URLSearchParams(location.search).get("ldwait")) * 1000;
+        if (extra > 0) await new Promise((r) => setTimeout(r, Math.min(extra, 30000)));
+        if (disposed) return;
+        // The scene starts rendering under the loader (opening move held); the bear runs on to KF3 and the loader goes out
+        // with it (the ice cracks from the bear's eye and breaks into the scene); the opener starts as the plates break.
+        // The scene's first frames (the heaviest) run under the paper with its opener posed `preroll` s in (the phase the
+        // previous loader gave it) and time standing still, then it rests so the bear's run to KF3 has the GPU, and resumes
+        // from that same frame when KF3 is drawn.
+        let openedAt = -1;
+        const loaderGone = loader.reveal(
+          (preroll) => {
+            engine.holdTime(true);
+            engine.releaseIntro(preroll);
+            engine.start();
+          },
+          () => {
+            engine.holdTime(false);
+            engine.start();
+            openedAt = performance.now();
+          },
+          () => engine.stop(),
+        );
         // User, 19 Nov: the text appears as the camera's entrance move settles, never with it ("jangan barengan"),
         // then "agak lebih awal dikit": it starts at 90 % of the eased move (~0.35 s before the end, the camera is
         // nearly still there). The loader dissolves first (12 s safety cap).
         // Phones / tablets ("di mobile kemunculannya kelamaan, majuin sedikit dari desktop"): at 72 % of the move.
         const mobile = typeof matchMedia === "function" && matchMedia("(max-width: 767px), (pointer: coarse)").matches;
         const introAt = mobile ? 0.72 : 0.9;
+        // Safety caps on visible time only (rAF does not run in a hidden tab; each step counts at most 100 ms): 12 s from the
+        // opener's start, 30 s overall.
         const introDone = new Promise<void>((resolve) => {
-          const t0 = performance.now();
+          let last = performance.now();
+          let seen = 0;
+          let seenOpen = 0;
           const poll = () => {
-            if (disposed || engine.state.intro >= introAt || performance.now() - t0 > 12000) resolve();
+            const now = performance.now();
+            const step = Math.min(100, now - last);
+            last = now;
+            seen += step;
+            if (openedAt >= 0) seenOpen += step;
+            if (disposed || engine.state.intro >= introAt || seenOpen > 12000 || seen > 30000) resolve();
             else requestAnimationFrame(poll);
           };
           poll();
         });
-        await Promise.all([loader.finish(), introDone]);
+        await Promise.all([loaderGone, introDone]);
         if (disposed) return;
         await Promise.all([revealHeroText(document, { delay: 0.05 }), ink.in(0.05)]);
       } catch (err) {
@@ -271,11 +343,30 @@ export function HeroExperience() {
         <img src="/hero/poster.webp" alt="" aria-hidden className="fixed inset-0 z-0 h-dvh w-screen object-cover" />
       )}
       {covered && (
+        // The loader's paper, caption and empty line (BEAR_LOADER_CSS), so the switch to the real loader is invisible.
         <div
           aria-hidden
           className="pointer-events-none fixed inset-0 z-[49]"
-          style={{ background: "linear-gradient(180deg, #e9eef5, #bccadb)" }}
-        />
+          style={{ background: "linear-gradient(180deg, #dcecfd 0%, #ffffff 100%)" }}
+        >
+          <div
+            style={{
+              position: "absolute",
+              left: "50%",
+              bottom: "calc(clamp(32px, 3.889vw, 72px) + env(safe-area-inset-bottom, 0px))",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: "clamp(12px, 1.111vw, 20px)",
+              transform: "translateX(-50%)",
+            }}
+          >
+            <div style={{ fontSize: "clamp(11px, 0.8333vw, 15px)", fontWeight: 400, lineHeight: 1, color: "#787ea0", whiteSpace: "nowrap" }}>
+              Setting the Scene
+            </div>
+            <div style={{ width: "clamp(140px, 11.667vw, 220px)", height: 1, background: "#dde4ff" }} />
+          </div>
+        </div>
       )}
       <div ref={loaderRef} className="pointer-events-none fixed inset-0 z-50" />
     </>

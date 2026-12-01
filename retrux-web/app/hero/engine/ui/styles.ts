@@ -245,6 +245,113 @@ export const LOADER_CSS = `
  * Masks clip with overflow:hidden but keep 0.12 em below the line box for descenders (line-height 1),
  * given back to the flow by the negative margin; a line at translateY(105%) still clears it.
  */
+/** Bear loader: the beat between the head starting towards KF3 and the dissolve (the previous loader's arm -> out beat). */
+export const BEAR_OUT_BEAT_MS = 150;
+
+/**
+ * Bear loader (client, 30 Nov; Figma 2997:1714 "D/Loader"): paper #DCECFD -> white, the mark centred (BearLoader places
+ * it), "Setting the Scene" (12 px Regular) + a 1 px line 56 px above the bottom at 1440. Sizes follow the page's vw scale.
+ * The way out is the previous loader's dissolve, value for value (client: "fade kaya awal"): blur on under the paper (arm),
+ * then the paper fades (0.9 s), the blur clears (1 s), the content fades (0.7 s) and rises 16 px (1 s), all on SOFT.
+ */
+export const BEAR_LOADER_CSS = `
+[data-hero-loader] {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  overflow: hidden;
+  pointer-events: auto;
+  font-family: var(--font-sans, "Space Grotesk"), "Space Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-hero-loader][data-state="out"] {
+  pointer-events: none;
+}
+[data-hero-loader-blur],
+[data-hero-loader-veil],
+[data-hero-loader-content] {
+  position: absolute;
+  inset: 0;
+}
+[data-hero-loader][data-state] [data-hero-loader-blur] {
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+[data-hero-loader-veil] {
+  background: linear-gradient(180deg, #dcecfd 0%, #ffffff 100%);
+  transition: opacity ${LOADER_DISSOLVE_MS * 0.9}ms ${SOFT};
+}
+[data-hero-loader-content] {
+  transition: opacity ${LOADER_DISSOLVE_MS * 0.7}ms ${SOFT}, transform ${LOADER_DISSOLVE_MS}ms ${SOFT};
+}
+[data-hero-loader-bear] {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+}
+[data-hero-loader-bear][data-2d] {
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+[data-hero-loader-bear][data-2d][data-ready] {
+  opacity: 1;
+}
+[data-hero-loader][data-gl] [data-hero-loader-bear][data-2d] {
+  display: none;
+}
+[data-hero-loader-foot] {
+  position: absolute;
+  left: 50%;
+  bottom: calc(clamp(32px, 3.889vw, 72px) + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(12px, 1.111vw, 20px);
+  transform: translateX(-50%);
+}
+[data-hero-loader-caption] {
+  /* Figma 2997:1717 (updated 30 Nov): text-caption 12 px Regular. */
+  font-size: clamp(11px, 0.8333vw, 15px);
+  font-weight: 400;
+  line-height: 1;
+  color: #787ea0;
+  white-space: nowrap;
+}
+[data-hero-loader-track] {
+  position: relative;
+  width: clamp(140px, 11.667vw, 220px);
+  height: 1px;
+  overflow: hidden;
+  background: #dde4ff;
+}
+[data-hero-loader-fill] {
+  position: absolute;
+  inset: 0;
+  background: #6988f8;
+  transform: scaleX(0);
+  transform-origin: 0 50%;
+}
+[data-hero-loader][data-state="out"] [data-hero-loader-blur] {
+  -webkit-backdrop-filter: blur(0px);
+  backdrop-filter: blur(0px);
+  transition: -webkit-backdrop-filter ${LOADER_DISSOLVE_MS}ms ${SOFT}, backdrop-filter ${LOADER_DISSOLVE_MS}ms ${SOFT};
+}
+[data-hero-loader][data-state="out"] [data-hero-loader-veil] {
+  opacity: 0;
+}
+[data-hero-loader][data-state="out"] [data-hero-loader-content] {
+  opacity: 0;
+  transform: translate3d(0, -16px, 0);
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-hero-loader][data-state="out"] [data-hero-loader-content] {
+    transform: none;
+  }
+}
+`;
+
 export const REVEAL_CSS = `
 [data-reveal]:not([data-revealed]) {
   opacity: 0;
