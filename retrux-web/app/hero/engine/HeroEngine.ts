@@ -42,11 +42,12 @@ const INTRO_DURATION = 3.4;
 /** Tumble speed during the opening move (eased intro progress 0..1 -> speed multiplier). */
 const introSpinAt = (introK: number) => 0.25 + 0.75 * smoothstep(0.0, 0.8, introK);
 
-/** Tumble-clock seconds that elapse during the opening move. */
-function introSpinIntegral() {
+/** Tumble-clock seconds that elapse during the opening move (its first `upTo` seconds when given). */
+function introSpinIntegral(upTo = INTRO_DURATION) {
   const n = 340;
+  const span = Math.min(Math.max(upTo, 0), INTRO_DURATION);
   let sum = 0;
-  for (let i = 0; i < n; i++) sum += introSpinAt(ease.inOutSoft((i + 0.5) / n)) * (INTRO_DURATION / n);
+  for (let i = 0; i < n; i++) sum += introSpinAt(ease.inOutSoft(((i + 0.5) / n) * (span / INTRO_DURATION))) * (span / n);
   return sum;
 }
 /** Panorama radiance clamp before prefiltering; the sun glint comes from the analytic light. */
@@ -154,6 +155,15 @@ export class HeroEngine {
   private running = false;
   private last = 0;
   private introStart = -1;
+  /** The opening move has started (introStart may be negative: a pre-rolled start begins before the scene's clock zero). */
+  private introStarted = false;
+  /**
+   * Bear loader (30 Nov): the scene renders under the loader (its first frames are the heaviest) while its opening move
+   * waits; the loader releases it as its ice breaks, so the opener plays whole, as before, from the loader's white.
+   */
+  private introHeld = false;
+  /** Seconds the opening move is already into when it is released (it ran under the loader's paper, as before). */
+  private introPreroll = 0;
   private visible = true;
   private onScreen = true;
   private fpsAcc = 0;
@@ -517,6 +527,8 @@ export class HeroEngine {
     this.hooks.setBackPass(true);
     await compile();
     this.hooks.setBackPass(false);
+    // The lake's cache passes are not in the scene graph (Water.compileCache).
+    await this.water?.compileCache(this.renderer, cam);
     this.scene.traverse((o) => {
       const m = (o as THREE.Mesh).material as THREE.ShaderMaterial | undefined;
       if (!m?.uniforms) return;
@@ -537,6 +549,29 @@ export class HeroEngine {
     Object.assign(d, saved);
     Object.assign(d.hold, hold);
     this.rings?.update(0, 0, d);
+  }
+
+  /** The opening move waits (frames still render, intro stays 0) until releaseIntro(). */
+  holdIntro() {
+    this.introHeld = true;
+  }
+
+  /**
+   * The opening move starts; `preroll` s of it count as already played (it starts that far in: tumble clock and camera as the
+   * played move leaves them), so it keeps the phase the previous loader gave it against the dissolve.
+   */
+  releaseIntro(preroll = 0) {
+    this.introHeld = false;
+    this.introPreroll = Math.min(Math.max(preroll, 0), 1);
+  }
+
+  /**
+   * Time stands still (every module sees dt = 0; frames still render) until called with false. The bear loader poses the
+   * pre-rolled opener under its paper this way: the frame its dissolve uncovers is the opener's own pose at that point, and the
+   * live frames go on from exactly there.
+   */
+  holdTime(on: boolean) {
+    this.frozen = on;
   }
 
   start() {
@@ -674,13 +709,18 @@ export class HeroEngine {
   private update(dt: number, warm: boolean) {
     const s = this.state;
     s.time += dt;
-    if (!warm && this.introStart < 0) {
-      this.introStart = s.time;
+    let preroll = 0;
+    if (!warm && !this.introStarted && !this.introHeld) {
+      this.introStarted = true;
+      this.introStart = s.time - this.introPreroll;
       // Start the tumble clock so its own cycle reaches the eye (every ring face-on) exactly as the
       // opening move ends: the eye reveal comes from the gyroscope's motion, not from a pull.
-      if (this.rings) this.rings.clock = Rings.EYE_TIME - introSpinIntegral();
+      // (Bear loader: a pre-rolled start begins that far into the cycle.)
+      if (this.rings) this.rings.clock = Rings.EYE_TIME - introSpinIntegral() + introSpinIntegral(this.introPreroll);
+      preroll = this.introPreroll;
+      this.introPreroll = 0;
     }
-    s.intro = this.introStart < 0 ? 0 : clamp((s.time - this.introStart) / INTRO_DURATION);
+    s.intro = this.introStarted ? clamp((s.time - this.introStart) / INTRO_DURATION) : 0;
     const intro = ease.inOutSoft(s.intro);
 
     this.choreo.update(dt);
@@ -689,6 +729,8 @@ export class HeroEngine {
     const introK = warm ? 1 : intro;
     // Steady hold (default): the camera frames ring A opened by its full constant push (Rings.openRadiusA, cached per push).
     if (this.rings && this.holdMode === "r11" && HOLD_SPIN.steady) this.rig.holdRadius = this.rings.openRadiusA(HOLD_SPIN.pushA);
+    // (Bear loader) A pre-rolled start: the camera as the played move leaves it that far in (this frame plays its last dt).
+    if (preroll > dt) this.rig.preroll(preroll - dt, s.time - preroll, d, (t) => ease.inOutSoft(clamp(t / INTRO_DURATION)));
     this.rig.update(dt, s.time, d, introK);
     // The hero rises with the dolly (Rings.tune.holdLift); the camera stays on the hold plate's pose, so the plate stays
     // registered. The shared orb centre follows (ice lantern, ring split depth, lake glint and reflection occlusion).

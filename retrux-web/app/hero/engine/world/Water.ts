@@ -3771,6 +3771,30 @@ export class Water {
     renderer.autoClear = prevAuto;
   }
 
+  /**
+   * Engine warm-up: links the cache passes' programs (in parallel where the browser can) as the passes draw them, into their own
+   * targets (linear, no tone mapping). They are not in the scene graph, so the scene's compile missed them and their first draw
+   * linked them on the first frame the camera stood still: the end of the opening move, as the hero text came in (a 0.2-0.5 s
+   * long task; bear loader, 1 Dec).
+   */
+  compileCache(renderer: THREE.WebGLRenderer, camera: THREE.Camera): Promise<unknown> {
+    const r = renderer as THREE.WebGLRenderer & { compileAsync?: (s: THREE.Object3D, c: THREE.Camera) => Promise<unknown> };
+    const prev = renderer.getRenderTarget();
+    const jobs: Promise<unknown>[] = [];
+    const passes: [THREE.Scene | undefined, THREE.WebGLRenderTarget | undefined][] = [
+      [this.cacheScene, this.cacheTarget],
+      [this.cacheNScene, this.cacheNTarget],
+    ];
+    for (const [scene, target] of passes) {
+      if (!scene || !target) continue;
+      renderer.setRenderTarget(target);
+      if (r.compileAsync) jobs.push(r.compileAsync(scene, camera));
+      else renderer.compile(scene, camera);
+    }
+    renderer.setRenderTarget(prev);
+    return Promise.all(jobs);
+  }
+
   /** The water reads the cache this frame (true) or computes the term (false). */
   setCacheOn(on: boolean) {
     const u = this.material.uniforms.uLkCacheOn;

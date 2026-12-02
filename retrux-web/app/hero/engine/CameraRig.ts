@@ -122,6 +122,20 @@ export class CameraRig {
    */
   private orbitGain = new Spring(1, 8, 1);
 
+  /**
+   * Bear loader: steps the camera through the first `seconds` of the opening move at ~60 Hz (introAt(t): the move's eased
+   * progress t s in, `time0` the scene time it started at), so a pre-rolled opener starts with the springs where the played
+   * move leaves them. (They start at the rest pose; without this they ran their chase to the move's low, close start on
+   * screen: a quick dolly in of ~2.5 m, then the move's own pull back. Client, 1 Dec: "gerak mundur dipercepat dl baru gerak
+   * maju lagi".)
+   */
+  preroll(seconds: number, time0: number, d: Drivers, introAt: (t: number) => number) {
+    const n = Math.round(seconds * 60);
+    if (n < 1) return;
+    const h = seconds / n;
+    for (let i = 1; i <= n; i++) this.update(h, time0 + i * h, d, introAt(i * h));
+  }
+
   update(dt: number, time: number, d: Drivers, intro: number) {
     const T = CAM_TARGETS;
     let r = T.rest.r;
