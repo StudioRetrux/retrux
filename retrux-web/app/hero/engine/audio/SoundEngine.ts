@@ -686,6 +686,12 @@ export class SoundEngine {
   private pressTime = 0;
   /** SFX_SYNC: the score is in its time-freeze state (set at FREEZE_AT into a hold, cleared on the release). */
   private frozenSnd = false;
+  /**
+   * SFX_SYNC: the freeze of this hold has been played. It is applied on the first audible frame past FREEZE_AT (the context
+   * can still be resuming at FREEZE_AT, iOS above all on the hold that switched sound on), and the release thaws only a freeze
+   * that was heard (no unfreeze bloom over a score that never slowed).
+   */
+  private freezeHeard = false;
   private broken = false;
   private lastShatter = 0;
   private ctlAcc = 0;
@@ -795,11 +801,13 @@ export class SoundEngine {
     let freezeEdge = SFX_SYNC ? false : pressEdge;
     let thawEdge = SFX_SYNC ? false : releaseEdge;
     if (SFX_SYNC) {
-      if (!this.frozenSnd && s.holding && s.holdTime >= FREEZE_AT) freezeEdge = this.frozenSnd = true;
+      if (!this.frozenSnd && s.holding && s.holdTime >= FREEZE_AT) this.frozenSnd = true;
       else if (this.frozenSnd && !s.holding) {
         this.frozenSnd = false;
-        thawEdge = true;
+        thawEdge = this.freezeHeard;
+        this.freezeHeard = false;
       }
+      freezeEdge = this.frozenSnd && !this.freezeHeard;
     }
     const rate = (s.shatter - this.lastShatter) / Math.max(dt, 1e-3);
     this.lastShatter = s.shatter;
@@ -817,7 +825,11 @@ export class SoundEngine {
     if (!g || !this.audible || g.ctx.state !== "running") return;
     const now = g.ctx.currentTime;
     const t = now + LOOKAHEAD;
-    if (freezeEdge) this.timeFreeze(g, t, true);
+    if (freezeEdge) {
+      // (SFX_SYNC: late by however long the context took past FREEZE_AT; the swell enters that much further in.)
+      this.timeFreeze(g, t, true, SFX_SYNC ? Math.max(0, s.holdTime - FREEZE_AT) : 0);
+      this.freezeHeard = true;
+    }
     if (thawEdge) this.timeFreeze(g, t, false);
     if (!PROCEDURAL) return;
     if (pressEdge) this.tink(g, t, s.pointer.nx);
@@ -914,7 +926,7 @@ export class SoundEngine {
    * slows to half speed (an octave down, like time stretching to a stop), closes behind a 650 Hz low-pass and dips 3 dB,
    * with the freeze swell on top; the release spins it back up with the unfreeze bloom.
    */
-  private timeFreeze(g: Graph, t: number, on: boolean) {
+  private timeFreeze(g: Graph, t: number, on: boolean, late = 0) {
     const m = this.music;
     if (m) {
       const p = m.src.playbackRate;
@@ -930,7 +942,8 @@ export class SoundEngine {
       m.gain.gain.setTargetAtTime(on ? MUSIC_LEVEL * db(-3) : MUSIC_LEVEL, t, 0.4);
     }
     const buf = on ? this.sfx.freeze : this.sfx.unfreeze;
-    if (!buf || this.live >= MAX_LIVE) return;
+    // (A freeze more than a second late has missed its swell's peak: the score still slows, without the swell.)
+    if (!buf || this.live >= MAX_LIVE || late > 1) return;
     const src = g.ctx.createBufferSource();
     src.buffer = buf;
     const level = on ? db(-4) : db(-6);
@@ -939,7 +952,7 @@ export class SoundEngine {
     // The freeze swell peaks 1.8 s in: start 0.6 s into it so the peak lands as the hold settles. (SFX_SYNC: it now starts
     // FREEZE_AT later, so it enters that much further in, with a short fade: the peak stays at the same hold time.)
     if (SFX_SYNC && on) gain.gain.setTargetAtTime(level, t, 0.03);
-    src.start(t, on ? (SFX_SYNC ? 0.6 + FREEZE_AT : 0.6) : 0);
+    src.start(t, on ? (SFX_SYNC ? 0.6 + FREEZE_AT + late : 0.6) : 0);
   }
 
   /** Fades out quickly, closes the AudioContext and removes every listener. */

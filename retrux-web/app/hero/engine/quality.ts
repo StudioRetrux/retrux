@@ -92,7 +92,10 @@ function touchPixelBudget(): number | undefined {
   return (mp > 0 ? Math.min(mp, 8) : 0.8) * 1e6;
 }
 
-/** `?gov=r11` restores the round-11 governor exactly (no gain check, 4 flips); `?gov=v2` the governor before UAT (v2). */
+/**
+ * `?gov=r11` restores the round-11 governor exactly (no gain check, 4 flips); `?gov=v2` the governor before UAT (v2). The touch
+ * pixel budget is its own switch: the whole pre-UAT render size on phones / tablets is `?gov=v2&pxcap=0`.
+ */
 const GOV_PARAM = typeof location !== "undefined" ? new URLSearchParams(location.search).get("gov") : null;
 const GOV_R11 = GOV_PARAM === "r11";
 /**
@@ -181,8 +184,11 @@ export class AdaptiveScale {
   private flips = 0;
   /** `?scale=0.75` pins the render scale (validation captures, perf comparisons). */
   private locked = false;
-  /** Governor v2: the last step down, waiting for its effect ({ from: the scale before it, fps: the frame rate before it }). */
-  private pending: { from: number; fps: number } | null = null;
+  /**
+   * Governor v2: the last step down, waiting for its effect ({ from: the scale before it, fps: the frame rate before it; v3 also
+   * held: whether that window had a hold }).
+   */
+  private pending: { from: number; fps: number; held?: boolean } | null = null;
   /** Governor v2: a step down bought no frame rate (the device is not fill-bound): the scale went back and stays. */
   private pinned = false;
   /** Governor v2: a step down that did buy frame rate has happened: going back up needs a long, steady surplus. */
@@ -361,7 +367,8 @@ export class AdaptiveScale {
     const top = Math.min(this.ceiling, this.budgetCeiling);
     const from = this._scale;
 
-    // A step up that did not hold: back, and no more rising this session.
+    // A step up that did not hold: back, and no more rising this session. (A hold in the window after it counts: the hold is
+    // the moment the frame rate matters most, so a scale that cannot keep it there is not one to keep.)
     if (this.pendingUp) {
       const p = this.pendingUp;
       this.pendingUp = null;
@@ -372,18 +379,23 @@ export class AdaptiveScale {
         return true;
       }
     }
-    // A step down that bought nothing (not fill-bound: CPU, compositor, a capture): back, pinned.
+    // A step down that bought nothing (not fill-bound: CPU, compositor, a capture): back, pinned. Only judged when both windows
+    // had a hold or neither did: a hold costs frames of its own, so a mixed pair says nothing about the scale (the step stays,
+    // unjudged; the next decisions go on from it).
     if (this.pending) {
       const p = this.pending;
       this.pending = null;
-      if (fps < p.fps * 1.04 && fps - p.fps < 2.5) {
+      if (p.held !== held) {
+        // (inconclusive)
+      } else if (fps < p.fps * 1.04 && fps - p.fps < 2.5) {
         this._scale = p.from;
         this.pinned = true;
         this.settle(nowMs);
         if (p.from <= this.floor + 1e-3) this.checkUnplayable(fps);
         return true;
+      } else {
+        this.dropped = true;
       }
-      this.dropped = true;
     }
 
     // The emergency floor, and the hero can still not be drawn: report it.
@@ -393,7 +405,7 @@ export class AdaptiveScale {
 
     const bottom = fps < 30 ? this.floor : minScale;
     if ((fps < 50 || low < 45) && this._scale > bottom + 1e-3) {
-      this.pending = { from: this._scale, fps };
+      this.pending = { from: this._scale, fps, held };
       this._scale = Math.max(bottom, this._scale - (fps < 24 ? 0.2 : 0.1));
       this.highStreak = 0;
     } else if (introDone && !held && low > 56 && this._scale < top - 1e-3) {

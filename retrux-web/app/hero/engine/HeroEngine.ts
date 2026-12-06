@@ -160,6 +160,8 @@ export class HeroEngine {
   private postParams: PostParams = { ...DEFAULT_POST, lensCenter: new THREE.Vector2() };
   private raf = 0;
   private running = false;
+  /** halt(): the hero gave up for this page (the poster is up); nothing starts the loop again. */
+  private halted = false;
   private last = 0;
   private introStart = -1;
   /** The opening move has started (introStart may be negative: a pre-rolled start begins before the scene's clock zero). */
@@ -596,7 +598,7 @@ export class HeroEngine {
   }
 
   start() {
-    if (this.running) return;
+    if (this.running || this.halted) return;
     this.running = true;
     this.last = performance.now();
     this.adaptive.reset();
@@ -619,6 +621,15 @@ export class HeroEngine {
   stop() {
     this.running = false;
     cancelAnimationFrame(this.raf);
+  }
+
+  /**
+   * Stops the loop for good (the device was reported unplayable and the poster replaced the hero): unlike stop(), a tab switch,
+   * the canvas scrolling back on screen, a context restore or the loader's hand-off do not start it again.
+   */
+  halt() {
+    this.halted = true;
+    this.stop();
   }
 
   private updateRunning() {

@@ -52,8 +52,11 @@ export function HeroExperience() {
     let sound: SoundEngine | null = null;
     // An explicit toggle choice wins over later holds and first interactions.
     let soundChosen = false;
+    // The hero failed (poster, no sound engine, Sound toggle hidden): a later tap must not open audio or fetch the score.
+    let noSound = false;
     let syncSound = () => {};
     const turnSoundOn = () => {
+      if (noSound) return;
       soundChosen = true;
       if (!sound) {
         unlockEarly();
@@ -116,7 +119,14 @@ export function HeroExperience() {
         });
       }
     };
-    if (SOUND_EARLY) armFirstInteraction();
+    if (SOUND_EARLY) {
+      // (Runs last on unmount: a context a gesture unlocked during the loader that no SoundEngine adopted is closed, and the
+      // audio session handed back.)
+      cleanups.push(() => {
+        if (!sound) discardEarly();
+      });
+      armFirstInteraction();
+    }
 
     (async () => {
       const rest = Promise.all([
@@ -192,7 +202,8 @@ export function HeroExperience() {
             if (gaveUp || disposed || new URLSearchParams(location.search).get("lowfps") === "keep") return;
             gaveUp = true;
             reportHeroFailure(`unplayable ${fps.toFixed(1)} fps`);
-            engine.stop();
+            // (halt, not stop: a tab switch or the loader's hand-off would start the loop again under the poster.)
+            engine.halt();
             document.documentElement.removeAttribute("data-hero-hold");
             setUnplayable(true);
           },
@@ -202,6 +213,7 @@ export function HeroExperience() {
         reportHeroFailure(err);
         // No WebGL 2 (the poster): the sound engine is never wired, so the Sound toggle would be a dead control.
         document.querySelector<HTMLElement>("[data-sound-toggle]")?.setAttribute("hidden", "");
+        noSound = true;
         discardEarly();
         setFailed(true);
         await loader.finish();
@@ -314,7 +326,8 @@ export function HeroExperience() {
         await engine.load();
         if (disposed) return;
         // The hero's assets are in: fetch the score now (low priority), so the first "sound on" plays at once.
-        if (SOUND_EARLY) prefetchAudio();
+        // (Not on Save-Data or 2G: there it waits for the first "sound on".)
+        if (SOUND_EARLY) prefetchAudio(true);
         // `?ldwait=6`: keep the loader 6 s longer (review the idle blink loop on a fast connection).
         const extra = Number(new URLSearchParams(location.search).get("ldwait")) * 1000;
         if (extra > 0) await new Promise((r) => setTimeout(r, Math.min(extra, 30000)));

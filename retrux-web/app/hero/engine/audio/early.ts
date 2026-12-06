@@ -83,9 +83,16 @@ export function fetchAudio(name: string): Promise<ArrayBuffer | null> {
   return p;
 }
 
-/** Starts fetching every audio file (idempotent). */
-export function prefetchAudio() {
+/**
+ * Starts fetching every audio file (idempotent). `ahead`: a prefetch before any "sound on" (after the hero's assets): skipped
+ * when the visitor asked to save data or the connection is 2G, where ~1.6 MB a muted visitor may never play costs too much.
+ */
+export function prefetchAudio(ahead = false) {
   if (typeof window === "undefined") return;
+  if (ahead) {
+    const c = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (c?.saveData || /(^|-)2g$/.test(c?.effectiveType ?? "")) return;
+  }
   for (const name of audioFiles()) void fetchAudio(name);
 }
 
