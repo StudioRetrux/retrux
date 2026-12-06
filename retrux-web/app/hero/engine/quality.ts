@@ -74,14 +74,55 @@ export function profileFor(tier: TierName): QualityProfile {
   const base = PROFILES[tier];
   if (!base || tier !== "T0" || typeof navigator === "undefined" || !(navigator.maxTouchPoints > 0)) return base;
   if (typeof location !== "undefined" && new URLSearchParams(location.search).get("t0res") === "r11") return base;
-  return { ...base, maxDpr: 2, minScale: 0.4, maxScale: 1, startScale: 0.6 };
+  return { ...base, maxDpr: 2, minScale: 0.4, maxScale: 1, startScale: 0.6, maxPixels: touchPixelBudget() };
 }
 
-/** `?gov=r11` restores the round-11 governor exactly (no gain check, 4 flips). */
-const GOV_R11 = typeof location !== "undefined" && new URLSearchParams(location.search).get("gov") === "r11";
+/**
+ * UAT (3-4 Dec). Rahul's iPhone: smooth for two holds, then 15-19 fps from the third: iOS caps rAF at 60, so the governor read
+ * every idle window as headroom and stepped 0.6 -> 0.8 -> 1.0 (DPR 2, ~1.3 MP), and the holds (the camera dollies into the ice,
+ * the costliest frames) could not hold that. Fikri's Galaxy Tab S7+: 4-5 fps: a tablet reaches the 1920x1080 buffer cap, so
+ * scale 1 drew ~2 MP of T0 ice on a phone GPU. Phones and tablets on T0 now keep the render target within a pixel budget,
+ * 0.8 MP (iPhone 14 ~0.78 of its DPR-2 buffer, i.e. DPR ~1.56; still 2.4x the 0.33 MP the client called low-res on 22 Nov).
+ * `?pxcap=0` lifts it (the previous profile), `?pxcap=1.2` sets it in MP.
+ */
+function touchPixelBudget(): number | undefined {
+  const q = typeof location !== "undefined" ? new URLSearchParams(location.search).get("pxcap") : null;
+  if (q === "0") return undefined;
+  const mp = Number(q);
+  return (mp > 0 ? Math.min(mp, 8) : 0.8) * 1e6;
+}
+
+/** `?gov=r11` restores the round-11 governor exactly (no gain check, 4 flips); `?gov=v2` the governor before UAT (v2). */
+const GOV_PARAM = typeof location !== "undefined" ? new URLSearchParams(location.search).get("gov") : null;
+const GOV_R11 = GOV_PARAM === "r11";
+/**
+ * Governor v3 (UAT, 3-4 Dec; default). What v2 got wrong on the testers' machines:
+ *  - Salza's Legion (3-5 fps) and Ariel's Vivobook (13 fps): v2 kept a step down only if it bought max(2.5 fps, 6 %); at 4 fps a
+ *    0.1 step buys ~1 fps (25 %), so it went back to full size and pinned there for the session. v3 judges the gain relative
+ *    (>= 4 %, or 2.5 fps).
+ *  - Nothing reacted before the opener had ended (3.4 s) and every decision waited 3 s: v3 decides every 1.5 s while the frame
+ *    rate is below 30, steps 0.2 below 24, also during the opener, and may then go below the tier's floor to an emergency floor
+ *    (minScale - 0.2): blurrier but alive.
+ *  - A step up was never checked (Rahul's iPhone): v3 steps up only on windows without a hold whose slowest third holds the
+ *    refresh rate, and takes a step up back (and stops rising) when the next decision lost >= 7 %.
+ *  - The step-down test used the mean, which hid the holds: v3 also steps down when the slowest third of the windows is below 45.
+ *  - A device that cannot draw the scene even at the emergency floor (< 10 fps for two decisions) is reported (onUnplayable):
+ *    the page shows the poster instead of a slideshow.
+ */
+export const GOV_V3 = !GOV_R11 && GOV_PARAM !== "v2";
+/** v3: frame rate under which the hero counts as unplayable at the emergency floor. */
+const UNPLAYABLE_FPS = 10;
+
+/**
+ * UAT (3-4 Dec): AMD's unnamed APU graphics ("AMD Radeon(TM) Graphics", "Radeon Vega 8 Graphics": Ryzen laptops such as the
+ * Legion / Vivobook class the testers used) fell through to the T1 default (MSAA 4, ice behind ice, full-size targets).
+ * They are integrated GPUs: T0. Named ones ("Radeon 780M Graphics") keep the default. `?tierrules=v2` restores the old rules.
+ */
+const APU_RULE = typeof location === "undefined" || new URLSearchParams(location.search).get("tierrules") !== "v2";
 
 const RULES: [RegExp, TierName][] = [
   [/swiftshader|llvmpipe|software|basic render|microsoft basic/i, "T0"],
+  ...(APU_RULE ? ([[/radeon\s*(vega\s*\d+\s*)?graphics|radeon\s*r[4-7]\s*graphics/i, "T0"]] as [RegExp, TierName][]) : []),
   [/rtx|quadro rtx|titan|rx\s*[67]\d{3}|radeon pro w[67]|arc\s*a[57]\d{2}|apple m\d (pro|max|ultra)/i, "T2"],
   [/iris\s*xe|arc\s*a3\d{2}|apple m\d|apple gpu.*m\d|gtx\s*(9|10|16)\d{2}|mx\s*\d{3}|rx\s*[45]\d{2}|vega|radeon.*(r9|rx)/i, "T1"],
   [/intel.*(hd|uhd|iris(\(r\))?\s*(plus|pro)?)|adreno|mali|powervr|apple gpu/i, "T0"],
@@ -148,8 +189,21 @@ export class AdaptiveScale {
   private dropped = false;
   /** Governor v2: frames up to this time are not measured (the re-allocation hitch and the mixed window right after a change). */
   private skipUntil = 0;
+  /** v3: the last step up, waiting for its effect. */
+  private pendingUp: { from: number; fps: number } | null = null;
+  /** v3: highest scale allowed (the profile's maximum, the pixel budget, a step up that did not hold). */
+  private ceiling: number;
+  private budgetCeiling = Infinity;
+  /** v3: a hold happened in the current decision window (no step up from it). */
+  private heldInWindow = false;
+  /** v3: consecutive decisions below UNPLAYABLE_FPS at the emergency floor. */
+  private lowStreak = 0;
+  private reported = false;
+  /** v3: called once when even the emergency floor cannot reach UNPLAYABLE_FPS. */
+  onUnplayable: ((fps: number) => void) | null = null;
 
   constructor(private profile: QualityProfile) {
+    this.ceiling = profile.maxScale;
     this._scale = Math.min(profile.maxScale, Math.max(profile.minScale, profile.startScale ?? profile.maxScale));
     const forced = typeof location !== "undefined" ? Number(new URLSearchParams(location.search).get("scale")) : NaN;
     if (forced > 0) {
@@ -162,21 +216,60 @@ export class AdaptiveScale {
     return this._scale;
   }
 
+  /** Diagnostics: governor version and flags. */
+  get status(): string {
+    const v = GOV_R11 ? "r11" : GOV_V3 ? "v3" : "v2";
+    const f = [this.locked && "locked", this.pinned && "pinned", this.dropped && "dropped", this.reported && "unplayable"].filter(Boolean).join(",");
+    const cap = Math.min(this.ceiling, this.budgetCeiling);
+    return `gov ${v}${f ? ` [${f}]` : ""} cap ${cap.toFixed(2)}`;
+  }
+
+  /** v3: the emergency floor (below the tier's minScale, reached only under 30 fps). */
+  private get floor() {
+    return Math.max(0.35, this.profile.minScale - 0.2);
+  }
+
+  /**
+   * The pixel budget for this buffer size (call from resize, before reading `scale`): caps the scale at
+   * sqrt(maxPixels / bufferPixels). Returns true when that lowered the current scale.
+   */
+  fitBudget(bufferPixels: number): boolean {
+    const budget = this.profile.maxPixels;
+    if (!budget || this.locked || bufferPixels <= 0) return false;
+    // Rounded down to the governor's 0.05 grid, so a budget never makes odd sizes.
+    this.budgetCeiling = Math.max(this.floor, Math.floor(Math.sqrt(budget / bufferPixels) * 20) / 20);
+    if (this._scale > this.budgetCeiling + 1e-3) {
+      this._scale = this.budgetCeiling;
+      return true;
+    }
+    return false;
+  }
+
   reset() {
     this.windowMs = 0;
     this.windowFrames = 0;
     this.samples = [];
     this.startedAt = -1;
     this.highStreak = 0;
+    this.heldInWindow = false;
+    // (v3: a pending check never spans a pause: its "before" was measured in another situation.)
+    if (GOV_V3) {
+      this.pending = null;
+      this.pendingUp = null;
+    }
   }
 
-  /** Feed one frame; returns true when the scale changed. */
-  update(frameMs: number, nowMs: number) {
+  /**
+   * Feed one frame; returns true when the scale changed. v3 also takes whether the opener has ended (before that only the
+   * emergency rules act) and whether a hold is on (no step up from a window with a hold).
+   */
+  update(frameMs: number, nowMs: number, introDone = true, holding = false) {
     if (this.locked) return false;
     if (this.startedAt < 0) {
       this.startedAt = nowMs;
       this.lastDecision = nowMs;
     }
+    if (GOV_V3) return this.updateV3(frameMs, nowMs, introDone, holding);
     if (nowMs - this.startedAt < 2000 || this.flips >= 4) return false;
     if (!GOV_R11 && nowMs < this.skipUntil) return false;
     this.windowMs += frameMs;
@@ -236,6 +329,98 @@ export class AdaptiveScale {
       return true;
     }
     return false;
+  }
+
+  private updateV3(frameMs: number, nowMs: number, introDone: boolean, holding: boolean) {
+    // The first frames carry the upload / first-use hitches: not the scene's speed.
+    if (nowMs - this.startedAt < 1500 || nowMs < this.skipUntil) return false;
+    if (holding) this.heldInWindow = true;
+    this.windowMs += frameMs;
+    this.windowFrames++;
+    if (this.windowMs >= 500) {
+      this.samples.push((this.windowFrames * 1000) / this.windowMs);
+      this.windowMs = 0;
+      this.windowFrames = 0;
+    }
+    const n = this.samples.length;
+    if (n < 3) return false;
+    const recent = (this.samples[n - 1] + this.samples[n - 2] + this.samples[n - 3]) / 3;
+    const urgent = recent < 30;
+    if (urgent ? nowMs - this.lastDecision < 1500 : nowMs - this.lastDecision < 3000 || n < 5) return false;
+    // During the opener only the emergency rules act (a step there is a visible pop; below 30 fps it is the lesser evil).
+    if (!introDone && !urgent) return false;
+    this.lastDecision = nowMs;
+    const sorted = [...this.samples].sort((a, b) => a - b);
+    const fps = this.samples.reduce((a, b) => a + b, 0) / n;
+    const third = Math.max(1, Math.round(n / 3));
+    const low = sorted.slice(0, third).reduce((a, b) => a + b, 0) / third;
+    const held = this.heldInWindow;
+    this.samples = [];
+    this.heldInWindow = false;
+    const { minScale } = this.profile;
+    const top = Math.min(this.ceiling, this.budgetCeiling);
+    const from = this._scale;
+
+    // A step up that did not hold: back, and no more rising this session.
+    if (this.pendingUp) {
+      const p = this.pendingUp;
+      this.pendingUp = null;
+      if (fps < p.fps * 0.93 && fps < 57) {
+        this.ceiling = p.from;
+        this._scale = p.from;
+        this.settle(nowMs);
+        return true;
+      }
+    }
+    // A step down that bought nothing (not fill-bound: CPU, compositor, a capture): back, pinned.
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      if (fps < p.fps * 1.04 && fps - p.fps < 2.5) {
+        this._scale = p.from;
+        this.pinned = true;
+        this.settle(nowMs);
+        if (p.from <= this.floor + 1e-3) this.checkUnplayable(fps);
+        return true;
+      }
+      this.dropped = true;
+    }
+
+    // The emergency floor, and the hero can still not be drawn: report it.
+    if (this._scale <= this.floor + 1e-3 || (this.pinned && fps < UNPLAYABLE_FPS)) this.checkUnplayable(fps);
+    else this.lowStreak = 0;
+    if (this.pinned) return false;
+
+    const bottom = fps < 30 ? this.floor : minScale;
+    if ((fps < 50 || low < 45) && this._scale > bottom + 1e-3) {
+      this.pending = { from: this._scale, fps };
+      this._scale = Math.max(bottom, this._scale - (fps < 24 ? 0.2 : 0.1));
+      this.highStreak = 0;
+    } else if (introDone && !held && low > 56 && this._scale < top - 1e-3) {
+      this.highStreak++;
+      if (this.highStreak >= (this.dropped ? 6 : 2)) {
+        this.pendingUp = { from: this._scale, fps };
+        this._scale = Math.min(top, this._scale + (this.dropped ? 0.05 : 0.1));
+        this.highStreak = 0;
+      }
+    } else if (low <= 56) {
+      this.highStreak = 0;
+    }
+    if (this._scale === from) return false;
+    this.settle(nowMs);
+    return true;
+  }
+
+  private checkUnplayable(fps: number) {
+    if (fps >= UNPLAYABLE_FPS) {
+      this.lowStreak = 0;
+      return;
+    }
+    this.lowStreak++;
+    if (this.lowStreak >= 2 && !this.reported) {
+      this.reported = true;
+      this.onUnplayable?.(fps);
+    }
   }
 
   /** Governor v2: after a scale change, start a clean measurement 0.7 s later (the change's own hitch is not the new scale's speed). */

@@ -652,6 +652,7 @@ export class Choreography {
     s.spin = d.spin;
     const holdT = this.phase === "expand" || this.phase === "release" ? this.now - this.pressAt - HOLD_ARM : Infinity;
     s.impulse = Math.exp(-Math.max(0, holdT) * 4);
+    s.holdTime = this.phase === "expand" ? holdT : -1;
   }
 
   private toIdle() {

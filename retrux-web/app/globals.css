@@ -86,3 +86,13 @@ body {
   -webkit-touch-callout: none;
   -webkit-tap-highlight-color: transparent;
 }
+
+/* Governor v3 (UAT, Dec): the poster fades in over a hero the device cannot draw (HeroExperience, onUnplayable). */
+@keyframes hero-poster-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
