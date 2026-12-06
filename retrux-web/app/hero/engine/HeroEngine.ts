@@ -35,7 +35,7 @@ export type HeroEngineOptions = {
   tier?: TierName;
   /**
    * Governor v3: even the emergency render scale cannot reach ~10 fps (a software renderer, a GPU far below the scene's
-   * budget). The page should show the poster instead.
+   * budget). The page decides (default: keep rendering; `?lowfps=poster`: stop and show the poster).
    */
   onUnplayable?: (fps: number) => void;
   debug?: boolean;

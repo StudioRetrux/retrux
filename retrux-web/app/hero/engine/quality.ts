@@ -110,7 +110,7 @@ const GOV_R11 = GOV_PARAM === "r11";
  *    refresh rate, and takes a step up back (and stops rising) when the next decision lost >= 7 %.
  *  - The step-down test used the mean, which hid the holds: v3 also steps down when the slowest third of the windows is below 45.
  *  - A device that cannot draw the scene even at the emergency floor (< 10 fps for two decisions) is reported (onUnplayable):
- *    the page shows the poster instead of a slideshow.
+ *    the page keeps rendering by default (user, 6 Dec); `?lowfps=poster` shows the poster instead.
  */
 export const GOV_V3 = !GOV_R11 && GOV_PARAM !== "v2";
 /** v3: frame rate under which the hero counts as unplayable at the emergency floor. */

@@ -30,7 +30,7 @@ export function HeroExperience() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const loaderRef = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
-  // Governor v3 found the device unable to draw the scene: the poster fades in over the stopped canvas.
+  // `?lowfps=poster`: governor v3 found the device unable to draw the scene; the poster fades in over the stopped canvas.
   const [unplayable, setUnplayable] = useState(false);
   // Static first-paint cover (server-rendered), dropped once the real loader has mounted.
   const [covered, setCovered] = useState(true);
@@ -196,10 +196,12 @@ export function HeroExperience() {
             else void ink.in(0.05);
           },
           // UAT (3-4 Dec: 3-5 fps on Salza's Legion, a frozen opener on Ariel's Oppo A3x): below ~10 fps even at the lowest
-          // render scale the hero is a slideshow that also slows the rest of the machine. Stop it and show the poster.
-          // `?lowfps=keep` keeps rendering (the previous behaviour).
+          // render scale. User, 6 Dec, on the poster replacing the live hero mid-visit: "jelek" (a still swapped in under the
+          // visitor's eyes). The hero keeps rendering at the emergency floor (the beat telemetry records the frame rate);
+          // the fallback is only for a browser that cannot run it at all (no WebGL 2, software renderer), shown from the start.
+          // `?lowfps=poster` = the mid-visit poster (stop the loop, fade the poster in).
           onUnplayable: (fps) => {
-            if (gaveUp || disposed || new URLSearchParams(location.search).get("lowfps") === "keep") return;
+            if (gaveUp || disposed || new URLSearchParams(location.search).get("lowfps") !== "poster") return;
             gaveUp = true;
             reportHeroFailure(`unplayable ${fps.toFixed(1)} fps`);
             // (halt, not stop: a tab switch or the loader's hand-off would start the loop again under the poster.)
@@ -410,7 +412,7 @@ export function HeroExperience() {
         <img src="/hero/poster.webp" alt="" aria-hidden className="fixed inset-0 z-0 h-dvh w-screen object-cover" />
       )}
       {unplayable && !failed && (
-        // The same poster over the stopped canvas (governor v3, onUnplayable), faded in.
+        // `?lowfps=poster` only: the same poster over the stopped canvas (governor v3, onUnplayable), faded in.
         // eslint-disable-next-line @next/next/no-img-element
         <img
           src="/hero/poster.webp"
