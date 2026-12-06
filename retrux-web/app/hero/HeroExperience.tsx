@@ -85,7 +85,9 @@ export function HeroExperience() {
       // Touch screens: iOS only lets audio start on a finger lift, so the first tap anywhere (or the lift that ends the first
       // press-and-hold) switches sound on inside that gesture; later lifts re-unlock it if iOS suspended it. Taps on links
       // count too (same as desktop, 22 Nov); the Sound toggle handles its own taps; a drag is not a tap.
-      if (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0) {
+      // (SOUND_EARLY: armed on every device: touch events only come from touch screens, and some in-app browsers / WebViews
+      // report maxTouchPoints 0, which left their visitors with the Sound button as the only way in.)
+      if (SOUND_EARLY || (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0)) {
         let tx = 0;
         let ty = 0;
         const onTouchStart = (e: TouchEvent) => {
