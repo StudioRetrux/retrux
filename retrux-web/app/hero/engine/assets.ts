@@ -151,6 +151,80 @@ async function decodeBitmap(buf: ArrayBuffer, mime: string, flipY: boolean, srgb
   }
 }
 
+/**
+ * UAT (3-4 Dec #10, the bear loader stuttering in Safari while the scene loaded): EXRLoader's PIZ / ZIP decompression and
+ * half-float conversion of the panorama (1.3 MB) and the sky maps ran on the main thread (~0.35 s of the long tasks at 4x CPU
+ * in Chrome; WebKit presents the bear's worker canvas through the main thread, so every long task there is a stalled bear).
+ * They are now decoded in a worker (exr.worker.ts, bundled to public/hero/exr-worker.js: same parser, same settings); any
+ * worker failure falls back to the main thread. `?exrdec=main` restores the main-thread decode.
+ */
+const EXR_WORKER =
+  typeof Worker !== "undefined" && (typeof location === "undefined" || new URLSearchParams(location.search).get("exrdec") !== "main");
+type ExrData = { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+let exrWorker: Worker | null = null;
+let exrBroken = false;
+let exrSeq = 0;
+let exrIdle = 0;
+const exrPending = new Map<number, { resolve: (d: ExrData) => void; reject: (e: unknown) => void }>();
+
+function parseExrMain(buf: ArrayBuffer): ExrData {
+  return new EXRLoader().setDataType(THREE.HalfFloatType).parse(buf) as unknown as ExrData;
+}
+
+function exrWorkerFail(err: unknown) {
+  exrBroken = true;
+  exrWorker?.terminate();
+  exrWorker = null;
+  for (const p of exrPending.values()) p.reject(err);
+  exrPending.clear();
+}
+
+/** The worker goes away 4 s after its last answer (a context restore re-creates it for the panorama). */
+function exrIdleLater() {
+  window.clearTimeout(exrIdle);
+  exrIdle = window.setTimeout(() => {
+    if (exrPending.size) return;
+    exrWorker?.terminate();
+    exrWorker = null;
+  }, 4000);
+}
+
+async function parseExr(buf: ArrayBuffer, base: string): Promise<ExrData> {
+  if (!EXR_WORKER || exrBroken) return parseExrMain(buf);
+  try {
+    if (!exrWorker) {
+      // (public/hero/exr-worker.js, built by scripts/build-exr-worker.mjs: Turbopack does not bundle module workers.)
+      const w = new Worker(`${base}exr-worker.js`);
+      w.onmessage = (e: MessageEvent<ExrData & { id: number; ok: boolean; error?: string }>) => {
+        const r = e.data;
+        const p = exrPending.get(r.id);
+        if (!p) return;
+        exrPending.delete(r.id);
+        if (r.ok) p.resolve(r);
+        else p.reject(new Error(r.error));
+        if (!exrPending.size) exrIdleLater();
+      };
+      w.onerror = (e) => {
+        e.preventDefault();
+        exrWorkerFail(new Error(e.message || "EXR worker failed"));
+      };
+      w.onmessageerror = () => exrWorkerFail(new Error("EXR worker message error"));
+      exrWorker = w;
+    }
+    window.clearTimeout(exrIdle);
+    const w = exrWorker;
+    const id = ++exrSeq;
+    return await new Promise<ExrData>((resolve, reject) => {
+      exrPending.set(id, { resolve, reject });
+      // Copied, not transferred: if the worker fails, the main thread still has the bytes to decode.
+      w.postMessage({ id, buf });
+    });
+  } catch (err) {
+    console.warn("[hero] EXR worker unavailable, decoding on the main thread", err);
+    return parseExrMain(buf);
+  }
+}
+
 async function decodeImage(buf: ArrayBuffer, mime: string) {
   const url = URL.createObjectURL(new Blob([buf], { type: mime }));
   try {
@@ -214,8 +288,7 @@ export async function loadHeroAssets(
   };
   const exr = async (key: string, file: string, mips = false) => {
     const buf = await fetchBytes(base + file, track(key), signal);
-    const loader = new EXRLoader().setDataType(THREE.HalfFloatType);
-    const d = loader.parse(buf) as { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+    const d = await parseExr(buf, base);
     const t = new THREE.DataTexture(d.data, d.width, d.height, d.format, d.type);
     t.colorSpace = THREE.LinearSRGBColorSpace;
     if (mips) {
@@ -401,8 +474,7 @@ export async function loadHeroAssets(
 export async function reloadPanorama(base: string) {
   const res = await fetch(base + ASSETS.panorama, { cache: "force-cache" });
   if (!res.ok) throw new Error(`[hero] ${ASSETS.panorama}: HTTP ${res.status}`);
-  const loader = new EXRLoader().setDataType(THREE.HalfFloatType);
-  const d = loader.parse(await res.arrayBuffer()) as { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+  const d = await parseExr(await res.arrayBuffer(), base);
   const t = new THREE.DataTexture(d.data, d.width, d.height, d.format, d.type);
   t.colorSpace = THREE.LinearSRGBColorSpace;
   t.mapping = THREE.EquirectangularReflectionMapping;
