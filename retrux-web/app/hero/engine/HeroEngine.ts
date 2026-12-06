@@ -160,6 +160,8 @@ export class HeroEngine {
   private postParams: PostParams = { ...DEFAULT_POST, lensCenter: new THREE.Vector2() };
   private raf = 0;
   private running = false;
+  /** Diagnostics (`?hud=1`): when the engine became ready (ms since navigation) and how long its warm-up (compile) took. */
+  private loadTiming: { ready: number; warm: number } | null = null;
   /** halt(): the hero gave up for this page (the poster is up); nothing starts the loop again. */
   private halted = false;
   private last = 0;
@@ -532,7 +534,9 @@ export class HeroEngine {
       center: this.shared.uOrbCenter.value.y,
     };
 
+    const warmAt = performance.now();
     await this.warmUp();
+    this.loadTiming = { ready: performance.now(), warm: performance.now() - warmAt };
     this.state.loaded = 1;
     this.state.ready = true;
     this.opts.onProgress?.(1);
@@ -883,7 +887,10 @@ export class HeroEngine {
   /** Diagnostics (`?hud=1`): render target size and the governor's state. */
   get diag(): string {
     const { width, height } = this.pipeline.size;
-    return `${this.profile.tier} scale ${this.adaptive.scale.toFixed(2)} ${width}x${height} (${((width * height) / 1e6).toFixed(2)} MP) dpr ${this.renderer.getPixelRatio().toFixed(2)} ${this.adaptive.status}`;
+    // (load: from navigation to ready; warm: of that, compiling every program and the warm-up frame. UAT #9, Windows loader.)
+    const t = this.loadTiming;
+    const load = t ? ` | load ${(t.ready / 1000).toFixed(1)}s warm ${(t.warm / 1000).toFixed(1)}s` : "";
+    return `${this.profile.tier} scale ${this.adaptive.scale.toFixed(2)} ${width}x${height} (${((width * height) / 1e6).toFixed(2)} MP) dpr ${this.renderer.getPixelRatio().toFixed(2)} ${this.adaptive.status}${load}`;
   }
 
   resize() {

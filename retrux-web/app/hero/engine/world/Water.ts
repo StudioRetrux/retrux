@@ -2127,6 +2127,20 @@ void main() {
 }
 `;
 
+/**
+ * UAT 3 Dec #9 (Windows 11 Firefox, RTX 4060: the loader held ~50 s, compile-bound; the water's programs are ~98 % of the
+ * compile cost). Experiment, opt-in: `?lkloop=dyn` gives the water's seven long loops (40 / 24 / 20 / 16 / 8 / LK_WALK_N /
+ * LK_WAVE2_N steps) a bound the compiler cannot fold, `N + uRxZero` (a uniform three.js never sets: 0), so a compiler that
+ * unrolls constant loops (FXC behind ANGLE's D3D backend) keeps them as loops. Same maths, same result. In SwiftShader it
+ * changed nothing (compile + first draw 221.8 s vs 221.6 s), so it stays off until it is measured on a Windows PC.
+ */
+const LK_DYN_LOOPS = typeof location !== "undefined" && new URLSearchParams(location.search).get("lkloop") === "dyn";
+const LK_DYN_LOOP = /for \(int i = ([01]); i (<=?) (40|24|20|16|8|LK_WALK_N|LK_WAVE2_N); i\+\+\)/g;
+function dynLoops(src: string): string {
+  if (!LK_DYN_LOOPS) return src;
+  return "uniform int uRxZero;\n" + src.replace(LK_DYN_LOOP, "for (int i = $1; i $2 ($3 + uRxZero); i++)");
+}
+
 const WATER_FRAG = /* glsl */ `
 ${GLSL_COMMON}
 ${GLSL_ENV}
@@ -3561,7 +3575,7 @@ export class Water {
     this.material = new THREE.ShaderMaterial({
       name: "rx-water",
       vertexShader: WATER_VERT,
-      fragmentShader: frag,
+      fragmentShader: dynLoops(frag),
       defines,
       uniforms: {
         ...(opts.projectors?.uniforms ?? {}),
@@ -3638,7 +3652,7 @@ export class Water {
       this.walkMaterial = new THREE.ShaderMaterial({
         name: "rx-water-walk",
         vertexShader: this.walkAnchored ? wl2gWalkVert(WATER_VERT) : WATER_VERT,
-        fragmentShader: this.wl3aWalk ? wl3aWalkFrag(wlAz ? wl2gWalkFrag(frag) : frag, this.wl3aCap, this.wl3aCapG) : wlAz ? wl2gWalkFrag(frag) : frag,
+        fragmentShader: dynLoops(this.wl3aWalk ? wl3aWalkFrag(wlAz ? wl2gWalkFrag(frag) : frag, this.wl3aCap, this.wl3aCapG) : wlAz ? wl2gWalkFrag(frag) : frag),
         defines: wd,
         uniforms: this.material.uniforms,
         depthTest: false,
@@ -3667,7 +3681,7 @@ export class Water {
         this.cacheMaterial = new THREE.ShaderMaterial({
           name: "rx-water-cache",
           vertexShader: WATER_VERT,
-          fragmentShader: frag,
+          fragmentShader: dynLoops(frag),
           defines: cd,
           uniforms: this.material.uniforms,
           depthTest: false,
@@ -3698,7 +3712,7 @@ export class Water {
           this.cacheNMaterial = new THREE.ShaderMaterial({
             name: "rx-water-cache-n",
             vertexShader: WATER_VERT,
-            fragmentShader: frag,
+            fragmentShader: dynLoops(frag),
             defines: nd,
             uniforms: this.material.uniforms,
             depthTest: false,
