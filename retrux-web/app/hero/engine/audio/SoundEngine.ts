@@ -1,5 +1,6 @@
 import { clamp, smoothstep } from "../math";
 import type { HeroState } from "../types";
+import { SOUND_EARLY, audioFiles, createAudioContext, fetchAudio, kickContext, setPlaybackSession, takeEarlyContext } from "./early";
 
 /**
  * Procedural sound for the ice hero, built from plain Web Audio nodes: no audio
@@ -76,6 +77,22 @@ const LOOKAHEAD = 0.02;
  * (their bus is muted and nothing triggers them); only the score and its freeze / unfreeze one-shots play.
  */
 const PROCEDURAL = false;
+const urlFlag = (k: string) => (typeof location !== "undefined" ? new URLSearchParams(location.search).get(k) : null);
+/**
+ * UAT (3-4 Dec): with PROCEDURAL off the full procedural graph (two 2 s noise buffers and a 3 s reverb impulse computed in JS
+ * inside the first tap, a convolver, wind / water / hum oscillators) was still built and kept running silently. Off, only the
+ * master is built: less work inside the gesture, no audio thread load on phones. `?sndgraph=full` restores the full graph.
+ */
+const LITE_GRAPH = !PROCEDURAL && urlFlag("sndgraph") !== "full";
+/**
+ * UAT (Noval, iPhone 17: "sound effect sama hold object effect nya agak telat (duluan sound nya)"): the time freeze started
+ * at the hold's arm (hold time 0) while the rings only start their move at ~0.6 s and lunge at ~0.82-0.88 s, so the score's
+ * slow-down led the picture by ~0.7 s. It now follows the choreography's own hold clock (HeroState.holdTime, also under a low
+ * frame rate) and starts with the move; a press released before that freezes nothing. `?sfxsync=r11` restores the old timing.
+ */
+const SFX_SYNC = urlFlag("sfxsync") !== "r11";
+/** Hold time (s) at which the score's time freeze starts: the rings' move (EXPAND_CAM_R11 0.1 at 0.6 s). */
+const FREEZE_AT = 0.6;
 /**
  * Magnific score level into the master. v2 (user, 19 Nov: "musicnya too hi profile"): the -22 LUFS low-profile loop
  * lands near -25.5 LUFS at the default volume 0.8, a background layer.
@@ -380,19 +397,7 @@ function burstCurve(points = 600): Float32Array {
 
 /** AudioContext, or webkitAudioContext on old Safari; null without Web Audio. */
 function createContext(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
-  const Ctor = w.AudioContext ?? w.webkitAudioContext;
-  if (!Ctor) return null;
-  try {
-    return new Ctor({ latencyHint: "balanced" });
-  } catch {
-    try {
-      return new Ctor();
-    } catch {
-      return null;
-    }
-  }
+  return createAudioContext();
 }
 
 function closeContext(ctx: AudioContext) {
@@ -401,6 +406,16 @@ function closeContext(ctx: AudioContext) {
   } catch {
     // Legacy contexts without close() go away with the page.
   }
+}
+
+/**
+ * LITE_GRAPH: only the master (the score and its one-shots play straight into it). Every procedural field stays unset: the
+ * procedural paths that read them all return early while PROCEDURAL is false.
+ */
+function liteGraph(ctx: AudioContext): Graph {
+  const master = gainNode(ctx, 0);
+  master.connect(ctx.destination);
+  return { ctx, master } as Graph;
 }
 
 /** The persistent graph: buses, reverb, limiter and the always-on bed. */
@@ -669,6 +684,14 @@ export class SoundEngine {
   private lastTime = -1;
   private wasPressed = false;
   private pressTime = 0;
+  /** SFX_SYNC: the score is in its time-freeze state (set at FREEZE_AT into a hold, cleared on the release). */
+  private frozenSnd = false;
+  /**
+   * SFX_SYNC: the freeze of this hold has been played. It is applied on the first audible frame past FREEZE_AT (the context
+   * can still be resuming at FREEZE_AT, iOS above all on the hold that switched sound on), and the release thaws only a freeze
+   * that was heard (no unfreeze bloom over a score that never slowed).
+   */
+  private freezeHeard = false;
   private broken = false;
   private lastShatter = 0;
   private ctlAcc = 0;
@@ -699,6 +722,14 @@ export class SoundEngine {
     return this.on;
   }
 
+  /** Diagnostics (`?hud=1`): the context's state, whether the score is playing, the session type. */
+  get diag(): string {
+    const st = this.g?.ctx.state ?? "none";
+    const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession?.type ?? "-";
+    const rate = this.music ? ` rate:${this.music.src.playbackRate.value.toFixed(2)}` : "";
+    return `${this.on ? "on" : "off"} ctx:${st} score:${this.music ? "yes" : this.musicLoading ? "loading" : "no"}${rate} session:${session}`;
+  }
+
   private get audible() {
     return this.on && !this.hidden && !this.disposed;
   }
@@ -712,6 +743,8 @@ export class SoundEngine {
   async setEnabled(on: boolean): Promise<void> {
     if (this.disposed) return;
     this.on = on;
+    // iOS: the session type must be "playback" before the context starts inside this gesture (early.ts).
+    if (on && SOUND_EARLY) setPlaybackSession(true);
     if (on && !this.g && !this.build()) {
       this.on = false;
       return;
@@ -765,6 +798,17 @@ export class SoundEngine {
     this.wasPressed = s.holding;
     if (pressEdge) this.pressTime = 0;
     else if (s.holding) this.pressTime += dt;
+    let freezeEdge = SFX_SYNC ? false : pressEdge;
+    let thawEdge = SFX_SYNC ? false : releaseEdge;
+    if (SFX_SYNC) {
+      if (!this.frozenSnd && s.holding && s.holdTime >= FREEZE_AT) this.frozenSnd = true;
+      else if (this.frozenSnd && !s.holding) {
+        this.frozenSnd = false;
+        thawEdge = this.freezeHeard;
+        this.freezeHeard = false;
+      }
+      freezeEdge = this.frozenSnd && !this.freezeHeard;
+    }
     const rate = (s.shatter - this.lastShatter) / Math.max(dt, 1e-3);
     this.lastShatter = s.shatter;
     let hit = false;
@@ -781,8 +825,12 @@ export class SoundEngine {
     if (!g || !this.audible || g.ctx.state !== "running") return;
     const now = g.ctx.currentTime;
     const t = now + LOOKAHEAD;
-    if (pressEdge) this.timeFreeze(g, t, true);
-    if (releaseEdge) this.timeFreeze(g, t, false);
+    if (freezeEdge) {
+      // (SFX_SYNC: late by however long the context took past FREEZE_AT; the swell enters that much further in.)
+      this.timeFreeze(g, t, true, SFX_SYNC ? Math.max(0, s.holdTime - FREEZE_AT) : 0);
+      this.freezeHeard = true;
+    }
+    if (thawEdge) this.timeFreeze(g, t, false);
     if (!PROCEDURAL) return;
     if (pressEdge) this.tink(g, t, s.pointer.nx);
     // The one-frame pop of a hold hits harder than the slow split of a click.
@@ -836,16 +884,22 @@ export class SoundEngine {
     this.musicLoading = true;
     const get = async (name: string) => {
       try {
-        const res = await fetch(`/hero/audio/${name}.mp3`);
-        if (!res.ok) return null;
-        return await g.ctx.decodeAudioData(await res.arrayBuffer());
+        // (SOUND_EARLY: the bytes are usually prefetched already, early.ts.)
+        let data: ArrayBuffer | null;
+        if (SOUND_EARLY) data = await fetchAudio(name);
+        else {
+          const res = await fetch(`/hero/audio/${name}.mp3`);
+          data = res.ok ? await res.arrayBuffer() : null;
+        }
+        // decodeAudioData detaches its input: decode a copy, so the shared bytes stay usable.
+        return data ? await g.ctx.decodeAudioData(SOUND_EARLY ? data.slice(0) : data) : null;
       } catch {
         return null;
       }
     };
     // `?music=alt` plays the second v2 candidate (A/B).
-    const alt = typeof location !== "undefined" && new URLSearchParams(location.search).get("music") === "alt";
-    const [bed, freeze, unfreeze] = await Promise.all([get(alt ? "ambient_alt" : "ambient"), get("freeze"), get("unfreeze")]);
+    const [bedName, freezeName, unfreezeName] = audioFiles();
+    const [bed, freeze, unfreeze] = await Promise.all([get(bedName), get(freezeName), get(unfreezeName)]);
     this.sfx = { freeze, unfreeze };
     if (!bed || this.disposed || this.g !== g) return;
     const src = g.ctx.createBufferSource();
@@ -860,7 +914,7 @@ export class SoundEngine {
     gain.gain.setTargetAtTime(MUSIC_LEVEL, t, 1.2);
     this.music = { src, lp, gain };
     // Loaded mid-hold (sound switched on by the first press-and-hold): start in the frozen state, no swell.
-    if (this.wasPressed) {
+    if (SFX_SYNC ? this.frozenSnd : this.wasPressed) {
       src.playbackRate.setValueAtTime(0.5, t);
       lp.frequency.setValueAtTime(650, t);
       gain.gain.setTargetAtTime(MUSIC_LEVEL * db(-3), t, 1.2);
@@ -872,28 +926,33 @@ export class SoundEngine {
    * slows to half speed (an octave down, like time stretching to a stop), closes behind a 650 Hz low-pass and dips 3 dB,
    * with the freeze swell on top; the release spins it back up with the unfreeze bloom.
    */
-  private timeFreeze(g: Graph, t: number, on: boolean) {
+  private timeFreeze(g: Graph, t: number, on: boolean, late = 0) {
     const m = this.music;
     if (m) {
       const p = m.src.playbackRate;
       p.cancelScheduledValues(t);
       p.setValueAtTime(p.value, t);
-      p.setTargetAtTime(on ? 0.5 : 1, t, on ? 0.45 : 0.32);
+      // (SFX_SYNC: the slow-down starts with the rings' move, so it settles with their lunge: 0.3 s instead of 0.45 s.)
+      p.setTargetAtTime(on ? 0.5 : 1, t, on ? (SFX_SYNC ? 0.3 : 0.45) : 0.32);
       m.lp.frequency.cancelScheduledValues(t);
       m.lp.frequency.setValueAtTime(m.lp.frequency.value, t);
-      m.lp.frequency.setTargetAtTime(on ? 650 : 18000, t, on ? 0.35 : 0.5);
+      m.lp.frequency.setTargetAtTime(on ? 650 : 18000, t, on ? (SFX_SYNC ? 0.28 : 0.35) : 0.5);
       m.gain.gain.cancelScheduledValues(t);
       m.gain.gain.setValueAtTime(m.gain.gain.value, t);
       m.gain.gain.setTargetAtTime(on ? MUSIC_LEVEL * db(-3) : MUSIC_LEVEL, t, 0.4);
     }
     const buf = on ? this.sfx.freeze : this.sfx.unfreeze;
-    if (!buf || this.live >= MAX_LIVE) return;
+    // (A freeze more than a second late has missed its swell's peak: the score still slows, without the swell.)
+    if (!buf || this.live >= MAX_LIVE || late > 1) return;
     const src = g.ctx.createBufferSource();
     src.buffer = buf;
-    const gain = gainNode(g.ctx, on ? db(-4) : db(-6));
+    const level = on ? db(-4) : db(-6);
+    const gain = gainNode(g.ctx, SFX_SYNC && on ? 0 : level);
     src.connect(gain).connect(g.master);
-    // The freeze swell peaks 1.8 s in: start 0.6 s into it so the peak lands as the hold settles.
-    src.start(t, on ? 0.6 : 0);
+    // The freeze swell peaks 1.8 s in: start 0.6 s into it so the peak lands as the hold settles. (SFX_SYNC: it now starts
+    // FREEZE_AT later, so it enters that much further in, with a short fade: the peak stays at the same hold time.)
+    if (SFX_SYNC && on) gain.gain.setTargetAtTime(level, t, 0.03);
+    src.start(t, on ? (SFX_SYNC ? 0.6 + FREEZE_AT + late : 0.6) : 0);
   }
 
   /** Fades out quickly, closes the AudioContext and removes every listener. */
@@ -925,17 +984,20 @@ export class SoundEngine {
   }
 
   private build(): boolean {
-    const ctx = createContext();
+    // The context the first gesture already created and unlocked during the loader (early.ts), if any.
+    const adopted = SOUND_EARLY ? takeEarlyContext() : null;
+    const ctx = adopted ?? createContext();
     if (!ctx) return false;
+    if (adopted) this.kicked = adopted;
     try {
-      this.g = buildGraph(ctx);
+      this.g = LITE_GRAPH ? liteGraph(ctx) : buildGraph(ctx);
     } catch (err) {
       console.warn("[hero] sound unavailable", err);
       closeContext(ctx);
       return false;
     }
     ctx.addEventListener("statechange", this.onState);
-    if (!PROCEDURAL) this.g.bus.gain.value = 0;
+    if (!PROCEDURAL && !LITE_GRAPH) this.g.bus.gain.value = 0;
     void this.loadMusic(this.g);
     const now = ctx.currentTime;
     this.nextLap = now + rand(1.5, 4);
@@ -1029,13 +1091,7 @@ export class SoundEngine {
     if (!ctx || ctx.state === "closed") return;
     try {
       if (ctx.state !== "running") void ctx.resume().catch(() => undefined);
-      if (this.kicked !== ctx) {
-        const src = ctx.createBufferSource();
-        src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
-        src.connect(ctx.destination);
-        src.start(0);
-        this.kicked = ctx;
-      }
+      if (this.kicked !== ctx && kickContext(ctx)) this.kicked = ctx;
     } catch {
       // Not in a gesture, or a legacy context: the next gesture retries.
     }
@@ -1046,12 +1102,7 @@ export class SoundEngine {
    * video would; off, the session goes back to the browser's default. No-op elsewhere.
    */
   private setSession(audible: boolean) {
-    try {
-      const s = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
-      if (s && typeof s.type === "string") s.type = audible ? "playback" : "auto";
-    } catch {
-      // Not supported.
-    }
+    setPlaybackSession(audible);
   }
 
   /** Recovers from outside suspensions (iOS "interrupted", device changes) while sound should play. */

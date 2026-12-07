@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "build:exr-worker": "node scripts/build-exr-worker.mjs",
     "start": "next start",
     "hero:lab": "node hero-lab/serve.mjs",
     "hero:lab:build": "node hero-lab/serve.mjs --build",

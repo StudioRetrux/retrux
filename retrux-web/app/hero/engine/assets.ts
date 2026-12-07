@@ -103,6 +103,128 @@ async function fetchBytes(url: string, onBytes: (loaded: number, total: number) 
   return out.buffer;
 }
 
+/**
+ * UAT (3-4 Dec: the bear loader stalled while the scene loaded; Noval's MacBook Air M3 Safari, Ariel's Oppo A3x): every plate,
+ * cloud and baked texture was an HTMLImageElement, and uploading one with UNPACK_FLIP_Y / unpremultiplied alpha makes the browser
+ * decode it again, synchronously, on the main thread (Chrome profile at 4x CPU: texSubImage2D 1.07 s of the 0.9 s and 1.4 s long
+ * tasks under the loader). They are now decoded by createImageBitmap, off the main thread, already flipped, unpremultiplied and
+ * colour-converted as the WebGL unpack settings asked; the upload is then a plain copy. Browsers whose createImageBitmap ignores
+ * imageOrientation (checked once) keep the image path. `?imgdec=img` restores it everywhere.
+ */
+const IMG_BITMAP =
+  typeof createImageBitmap === "function" && (typeof location === "undefined" || new URLSearchParams(location.search).get("imgdec") !== "img");
+let flipProbe: Promise<boolean> | null = null;
+/** True when createImageBitmap honours imageOrientation "flipY" (a 1x2 image, red over blue, must come back blue over red). */
+function bitmapFlips(): Promise<boolean> {
+  flipProbe ??= (async () => {
+    try {
+      const src = new ImageData(new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 255, 255]), 1, 2);
+      const bmp = await createImageBitmap(src, { imageOrientation: "flipY" });
+      const c = document.createElement("canvas");
+      c.width = 1;
+      c.height = 2;
+      const g = c.getContext("2d");
+      if (!g) return false;
+      g.drawImage(bmp, 0, 0);
+      bmp.close();
+      const top = g.getImageData(0, 0, 1, 1).data;
+      return top[2] > 200 && top[0] < 50;
+    } catch {
+      return false;
+    }
+  })();
+  return flipProbe;
+}
+
+/** The image decoded off the main thread, ready to upload as WebGL would have unpacked it; null where that is not possible. */
+async function decodeBitmap(buf: ArrayBuffer, mime: string, flipY: boolean, srgb: boolean): Promise<ImageBitmap | null> {
+  if (!IMG_BITMAP || (flipY && !(await bitmapFlips()))) return null;
+  try {
+    return await createImageBitmap(new Blob([buf], { type: mime }), {
+      imageOrientation: flipY ? "flipY" : "from-image",
+      premultiplyAlpha: "none",
+      // three.js unpacks colour textures with BROWSER_DEFAULT_WEBGL and data textures with NONE.
+      colorSpaceConversion: srgb ? "default" : "none",
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * UAT (3-4 Dec #10, the bear loader stuttering in Safari while the scene loaded): EXRLoader's PIZ / ZIP decompression and
+ * half-float conversion of the panorama (1.3 MB) and the sky maps ran on the main thread (~0.35 s of the long tasks at 4x CPU
+ * in Chrome; WebKit presents the bear's worker canvas through the main thread, so every long task there is a stalled bear).
+ * They are now decoded in a worker (exr.worker.ts, bundled to public/hero/exr-worker.js: same parser, same settings); any
+ * worker failure falls back to the main thread. `?exrdec=main` restores the main-thread decode.
+ */
+const EXR_WORKER =
+  typeof Worker !== "undefined" && (typeof location === "undefined" || new URLSearchParams(location.search).get("exrdec") !== "main");
+type ExrData = { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+let exrWorker: Worker | null = null;
+let exrBroken = false;
+let exrSeq = 0;
+let exrIdle = 0;
+const exrPending = new Map<number, { resolve: (d: ExrData) => void; reject: (e: unknown) => void }>();
+
+function parseExrMain(buf: ArrayBuffer): ExrData {
+  return new EXRLoader().setDataType(THREE.HalfFloatType).parse(buf) as unknown as ExrData;
+}
+
+function exrWorkerFail(err: unknown) {
+  exrBroken = true;
+  exrWorker?.terminate();
+  exrWorker = null;
+  for (const p of exrPending.values()) p.reject(err);
+  exrPending.clear();
+}
+
+/** The worker goes away 4 s after its last answer (a context restore re-creates it for the panorama). */
+function exrIdleLater() {
+  window.clearTimeout(exrIdle);
+  exrIdle = window.setTimeout(() => {
+    if (exrPending.size) return;
+    exrWorker?.terminate();
+    exrWorker = null;
+  }, 4000);
+}
+
+async function parseExr(buf: ArrayBuffer, base: string): Promise<ExrData> {
+  if (!EXR_WORKER || exrBroken) return parseExrMain(buf);
+  try {
+    if (!exrWorker) {
+      // (public/hero/exr-worker.js, built by scripts/build-exr-worker.mjs: Turbopack does not bundle module workers.)
+      const w = new Worker(`${base}exr-worker.js`);
+      w.onmessage = (e: MessageEvent<ExrData & { id: number; ok: boolean; error?: string }>) => {
+        const r = e.data;
+        const p = exrPending.get(r.id);
+        if (!p) return;
+        exrPending.delete(r.id);
+        if (r.ok) p.resolve(r);
+        else p.reject(new Error(r.error));
+        if (!exrPending.size) exrIdleLater();
+      };
+      w.onerror = (e) => {
+        e.preventDefault();
+        exrWorkerFail(new Error(e.message || "EXR worker failed"));
+      };
+      w.onmessageerror = () => exrWorkerFail(new Error("EXR worker message error"));
+      exrWorker = w;
+    }
+    window.clearTimeout(exrIdle);
+    const w = exrWorker;
+    const id = ++exrSeq;
+    return await new Promise<ExrData>((resolve, reject) => {
+      exrPending.set(id, { resolve, reject });
+      // Copied, not transferred: if the worker fails, the main thread still has the bytes to decode.
+      w.postMessage({ id, buf });
+    });
+  } catch (err) {
+    console.warn("[hero] EXR worker unavailable, decoding on the main thread", err);
+    return parseExrMain(buf);
+  }
+}
+
 async function decodeImage(buf: ArrayBuffer, mime: string) {
   const url = URL.createObjectURL(new Blob([buf], { type: mime }));
   try {
@@ -149,10 +271,13 @@ export async function loadHeroAssets(
     const buf = await fetchBytes(base + file, track(key), signal);
     return gltf.parseAsync(buf, base);
   };
-  const tex = async (key: string, file: string, srgb: boolean) => {
+  const tex = async (key: string, file: string, srgb: boolean, flipY = true) => {
     const buf = await fetchBytes(base + file, key in WEIGHTS ? track(key) : () => {}, signal);
-    const img = await decodeImage(buf, file.endsWith(".webp") ? "image/webp" : "image/png");
-    const t = new THREE.Texture(img);
+    const mime = file.endsWith(".webp") ? "image/webp" : "image/png";
+    const bmp = await decodeBitmap(buf, mime, flipY, srgb);
+    const t = new THREE.Texture(bmp ?? (await decodeImage(buf, mime)));
+    // (An ImageBitmap is already flipped; WebGL ignores the unpack flip for it.)
+    t.flipY = bmp ? false : flipY;
     t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     t.generateMipmaps = true;
     t.minFilter = THREE.LinearMipmapLinearFilter;
@@ -163,8 +288,7 @@ export async function loadHeroAssets(
   };
   const exr = async (key: string, file: string, mips = false) => {
     const buf = await fetchBytes(base + file, track(key), signal);
-    const loader = new EXRLoader().setDataType(THREE.HalfFloatType);
-    const d = loader.parse(buf) as { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+    const d = await parseExr(buf, base);
     const t = new THREE.DataTexture(d.data, d.width, d.height, d.format, d.type);
     t.colorSpace = THREE.LinearSRGBColorSpace;
     if (mips) {
@@ -263,7 +387,7 @@ export async function loadHeroAssets(
           : P4E4.fill && E4_FILL.has(o.node) ? f.replace(/\.webp$/, "_p5f.webp") : f;
       const pick = (o: (typeof entries)[number]) =>
         e4(o, p4(o, wisp ? (texS2 ? (o.textureS2 ?? o.texture) : o.texture) : (o.textureWithWisp ?? o.textureS2 ?? o.texture)));
-      const texs = await Promise.all(entries.map((o) => tex(`baked_${o.node}`, pick(o), true)));
+      const texs = await Promise.all(entries.map((o) => tex(`baked_${o.node}`, pick(o), true, false)));
       const map: Record<string, THREE.Texture> = {};
       entries.forEach((o, i) => {
         // glTF UVs: no flip (the PNG's top row is v = 1 before the exporter's 1 - v).
@@ -350,8 +474,7 @@ export async function loadHeroAssets(
 export async function reloadPanorama(base: string) {
   const res = await fetch(base + ASSETS.panorama, { cache: "force-cache" });
   if (!res.ok) throw new Error(`[hero] ${ASSETS.panorama}: HTTP ${res.status}`);
-  const loader = new EXRLoader().setDataType(THREE.HalfFloatType);
-  const d = loader.parse(await res.arrayBuffer()) as { width: number; height: number; data: Uint16Array; format: THREE.PixelFormat; type: THREE.TextureDataType };
+  const d = await parseExr(await res.arrayBuffer(), base);
   const t = new THREE.DataTexture(d.data, d.width, d.height, d.format, d.type);
   t.colorSpace = THREE.LinearSRGBColorSpace;
   t.mapping = THREE.EquirectangularReflectionMapping;

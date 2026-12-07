@@ -25,6 +25,11 @@ export type QualityProfile = {
   maxScale: number;
   /** The render scale a session starts at (default: maxScale); the governor moves it between minScale and maxScale. */
   startScale?: number;
+  /**
+   * Pixel budget of the render target (pipeline width x height): the render scale never goes above sqrt(maxPixels / buffer
+   * pixels). Unset = no budget.
+   */
+  maxPixels?: number;
   /** MSAA samples on the main HDR target (0 = off). */
   msaa: number;
   /** Size of the refraction copy relative to the main target. */
@@ -63,6 +68,8 @@ export type HeroState = {
   shatter: number;
   /** Decaying 0..1 pulse fired on press and on release. */
   impulse: number;
+  /** Seconds into the current hold's own timeline (the choreography's clock, after the click window); -1 outside a hold. */
+  holdTime: number;
   /** Current gyroscope speed multiplier (1 = idle). */
   spin: number;
   /** 0..1: how face-on (concentric) the rings are; 1 = the "eye" pose. */
@@ -87,6 +94,7 @@ export const createHeroState = (): HeroState => ({
   hold: 0,
   shatter: 0,
   impulse: 0,
+  holdTime: -1,
   spin: 1,
   alignment: 0,
   intro: 0,

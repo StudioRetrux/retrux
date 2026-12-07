@@ -14,7 +14,7 @@ import { clamp, ease, smoothstep } from "./math";
 import { DEFAULT_POST, PostChain, type PostParams } from "./pipeline/PostChain";
 import { createAAUniforms, P4PERF, RenderPipeline, type PassHooks } from "./pipeline/RenderPipeline";
 import { GpuTimer, trackGpuMemory, type GpuMemory } from "./gpuMemory";
-import { AdaptiveScale, detectTier, profileFor } from "./quality";
+import { AdaptiveScale, GOV_V3, detectTier, profileFor } from "./quality";
 import { createHeroState, LAYER, type HeroState, type QualityProfile, type TierName } from "./types";
 import { createSharedUniforms, cubeUVDefines } from "./uniforms";
 import { EnvEdge } from "./world/EnvEdge";
@@ -33,6 +33,11 @@ export type HeroEngineOptions = {
   onHoldChange?: (holding: boolean) => void;
   /** Force a quality tier (also `?tier=T0|T1|T2`). */
   tier?: TierName;
+  /**
+   * Governor v3: even the emergency render scale cannot reach ~10 fps (a software renderer, a GPU far below the scene's
+   * budget). The page decides (default: keep rendering; `?lowfps=poster`: stop and show the poster).
+   */
+  onUnplayable?: (fps: number) => void;
   debug?: boolean;
 };
 
@@ -69,6 +74,8 @@ const push = (a: number[], v: number) => {
 };
 
 /** Drawing-buffer pixel budget (1920 x 1080). `?maxpx=<n>` overrides it in the lab for memory / sharpness comparisons. */
+const SOFTWARE_GL_OK = typeof location !== "undefined" && new URLSearchParams(location.search).get("swgl") === "1";
+const SOFTWARE_GPU = /swiftshader|llvmpipe|softpipe|basic render|software rasterizer/i;
 const MAX_BUFFER_PX = Number(typeof location !== "undefined" && new URLSearchParams(location.search).get("maxpx")) || 1920 * 1080;
 
 export class HeroEngine {
@@ -153,6 +160,10 @@ export class HeroEngine {
   private postParams: PostParams = { ...DEFAULT_POST, lensCenter: new THREE.Vector2() };
   private raf = 0;
   private running = false;
+  /** Diagnostics (`?hud=1`): when the engine became ready (ms since navigation) and how long its warm-up (compile) took. */
+  private loadTiming: { ready: number; warm: number } | null = null;
+  /** halt(): the hero gave up for this page (the poster is up); nothing starts the loop again. */
+  private halted = false;
   private last = 0;
   private introStart = -1;
   /** The opening move has started (introStart may be negative: a pre-rolled start begins before the scene's clock zero). */
@@ -191,6 +202,10 @@ export class HeroEngine {
       stencil: false,
       depth: true,
       powerPreference: "high-performance",
+      // UAT (3-4 Dec): a software renderer (Chrome / Edge with the GPU blocklisted or acceleration off: SwiftShader / WARP;
+      // Firefox's Basic Render Driver / llvmpipe) drew the scene at a few frames a second and slowed every other tab. Those
+      // contexts are refused here, so the page shows the poster. `?swgl=1` allows them (headless QA, the previous behaviour).
+      failIfMajorPerformanceCaveat: !SOFTWARE_GL_OK,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
@@ -200,6 +215,12 @@ export class HeroEngine {
 
     const urlTier = typeof location !== "undefined" ? new URLSearchParams(location.search).get("tier") : null;
     const detected = detectTier(this.renderer.getContext() as WebGL2RenderingContext);
+    // (A context the browser did not flag, e.g. SwiftShader chosen on the command line or an unflagged llvmpipe: same rule.)
+    if (!SOFTWARE_GL_OK && SOFTWARE_GPU.test(detected.gpu)) {
+      this.renderer.dispose();
+      this.renderer.forceContextLoss();
+      throw new Error(`[hero] software renderer refused: ${detected.gpu}`);
+    }
     const tier = (opts.tier ?? (urlTier as TierName | null) ?? detected.tier) as TierName;
     this.profile = profileFor(tier) ?? profileFor(detected.tier);
     // `?ibi=0` / `?ibi=1` forces the ice-behind-ice split off / on (A/B captures and perf comparisons).
@@ -208,6 +229,10 @@ export class HeroEngine {
     this.gpu = detected.gpu;
     this.state.tier = this.profile.tier;
     this.adaptive = new AdaptiveScale(this.profile);
+    this.adaptive.onUnplayable = (fps) => {
+      console.warn(`[hero] unplayable: ${fps.toFixed(1)} fps (render scale ${this.adaptive.scale.toFixed(2)})`);
+      opts.onUnplayable?.(fps);
+    };
     if (opts.debug) console.info(`[hero] GPU "${detected.gpu}" -> ${this.profile.tier} (${detected.reason})`);
 
     this.pipeline = new RenderPipeline(this.renderer, this.profile, this.shared);
@@ -509,7 +534,9 @@ export class HeroEngine {
       center: this.shared.uOrbCenter.value.y,
     };
 
+    const warmAt = performance.now();
     await this.warmUp();
+    this.loadTiming = { ready: performance.now(), warm: performance.now() - warmAt };
     this.state.loaded = 1;
     this.state.ready = true;
     this.opts.onProgress?.(1);
@@ -575,7 +602,7 @@ export class HeroEngine {
   }
 
   start() {
-    if (this.running) return;
+    if (this.running || this.halted) return;
     this.running = true;
     this.last = performance.now();
     this.adaptive.reset();
@@ -598,6 +625,15 @@ export class HeroEngine {
   stop() {
     this.running = false;
     cancelAnimationFrame(this.raf);
+  }
+
+  /**
+   * Stops the loop for good (the device was reported unplayable and the poster replaced the hero): unlike stop(), a tab switch,
+   * the canvas scrolling back on screen, a context restore or the loader's hand-off do not start it again.
+   */
+  halt() {
+    this.halted = true;
+    this.stop();
   }
 
   private updateRunning() {
@@ -671,7 +707,8 @@ export class HeroEngine {
       this.fpsAcc = 0;
       this.fpsFrames = 0;
     }
-    if (this.state.intro >= 1 && this.adaptive.update(frameMs, now)) this.resize();
+    // (v3 also acts during the opener, emergency steps only; v2 / r11 started after it.)
+    if ((GOV_V3 || this.state.intro >= 1) && this.adaptive.update(frameMs, now, this.state.intro >= 1, this.state.holding)) this.resize();
   }
 
   /** Debug / validation helpers (lab `?debug`, screenshot tests). */
@@ -847,6 +884,15 @@ export class HeroEngine {
     this.post.render(this.pipeline.main.texture, pp);
   }
 
+  /** Diagnostics (`?hud=1`): render target size and the governor's state. */
+  get diag(): string {
+    const { width, height } = this.pipeline.size;
+    // (load: from navigation to ready; warm: of that, compiling every program and the warm-up frame. UAT #9, Windows loader.)
+    const t = this.loadTiming;
+    const load = t ? ` | load ${(t.ready / 1000).toFixed(1)}s warm ${(t.warm / 1000).toFixed(1)}s` : "";
+    return `${this.profile.tier} scale ${this.adaptive.scale.toFixed(2)} ${width}x${height} (${((width * height) / 1e6).toFixed(2)} MP) dpr ${this.renderer.getPixelRatio().toFixed(2)} ${this.adaptive.status}${load}`;
+  }
+
   resize() {
     const c = this.opts.canvas;
     const w = Math.max(1, c.clientWidth);
@@ -862,6 +908,8 @@ export class HeroEngine {
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
     const buf = this.renderer.getDrawingBufferSize(this.tmpSize);
+    // Phones / tablets on T0: the render target stays within the profile's pixel budget (quality.ts touchPixelBudget).
+    this.adaptive.fitBudget(buf.x * buf.y);
     const scale = this.adaptive.scale;
     this.pipeline.setSize(buf.x * scale, buf.y * scale);
     this.post.setSize(this.pipeline.size.width, this.pipeline.size.height);
